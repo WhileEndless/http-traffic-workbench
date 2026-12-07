@@ -18,9 +18,11 @@ final class LogoutFields {
     private final JTextField response = new JTextField(25);
     private final JLabel bodyConditions = new JLabel("Body conditions are set in Project settings.");
     private final List<JTextField> inputs = List.of(path, method, statuses, request, response);
+    private final boolean exactPathByDefault;
     private boolean editable = true;
 
     LogoutFields(boolean exactPathByDefault) {
+        this.exactPathByDefault = exactPathByDefault;
         path.setToolTipText(exactPathByDefault ? "Enter an exact path such as /logout or a regex such as ^/logout$."
                 : "Enter a regex such as ^/logout$. Clear this field to disable the logout rule.");
         method.setToolTipText("Optional HTTP method, such as POST. Blank matches any method.");
@@ -50,7 +52,7 @@ final class LogoutFields {
     }
 
     void setRule(LogoutRule rule) {
-        path.setText(rule.path());
+        path.setText(exactPathByDefault ? CaptureProfile.readablePath(rule.path()) : rule.path());
         method.setText(rule.method());
         statuses.setText(rule.statuses().isEmpty() ? DEFAULT_STATUSES : rule.statuses());
         request.setText(rule.requestBody());

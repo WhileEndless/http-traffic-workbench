@@ -11,6 +11,10 @@ import java.util.regex.PatternSyntaxException;
 record LogoutRule(String path, String method, String statuses, String requestBody, String responseBody) {
     static final LogoutRule NONE = new LogoutRule("", "", "", "", "");
 
+    boolean configured() {
+        return !path.isEmpty();
+    }
+
     Compiled compile() {
         if (path.isEmpty()) {
             if (!equals(NONE)) throw new IllegalArgumentException("Enter a logout path to use logout conditions.");
@@ -48,6 +52,22 @@ record LogoutRule(String path, String method, String statuses, String requestBod
             if (response == null) return statuses.isEmpty() && responseBody == null;
             return (statuses.isEmpty() || TrafficFilters.matchesStatus(statuses, response.statusCode()))
                     && (responseBody == null || TimedRegex.finds(responseBody, Util.text(response, null, limit).body()));
+        }
+
+        String rejectionReason(HttpResponse response, int limit) {
+            if (response == null) {
+                return statuses.isEmpty() && responseBody == null ? "" : "No response received";
+            }
+            if (!statuses.isEmpty() && !TrafficFilters.matchesStatus(statuses, response.statusCode())) {
+                return "HTTP " + response.statusCode() + " did not match logout status rule";
+            }
+            if (responseBody != null && !TimedRegex.finds(responseBody, Util.text(response, null, limit).body())) {
+                if (response.body() != null && response.body().length() > limit) {
+                    return "Response body did not match logout rule (exceeded " + (limit / 1024) + " KiB limit)";
+                }
+                return "Response body did not match logout rule";
+            }
+            return "";
         }
     }
 }

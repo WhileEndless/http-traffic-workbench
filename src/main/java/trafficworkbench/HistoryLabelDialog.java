@@ -10,6 +10,9 @@ import javax.swing.text.JTextComponent;
 import javax.swing.table.DefaultTableModel;
 import java.awt.*;
 import java.awt.event.KeyEvent;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutionException;
@@ -17,6 +20,8 @@ import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 final class HistoryLabelDialog extends JDialog {
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss")
+            .withZone(ZoneId.systemDefault());
     private final MontoyaApi api;
     private final ScanQueue scans;
     private final java.util.function.Supplier<CaptureProfile> profile;
@@ -40,9 +45,15 @@ final class HistoryLabelDialog extends JDialog {
     private final JComboBox<String> field = new JComboBox<>();
     private final JComboBox<String> cookie = new JComboBox<>();
     private final JCheckBox live = new JCheckBox("Label new Proxy records automatically");
-    private final DefaultTableModel sample = new DefaultTableModel(new String[]{"URL", "Proposed user label"}, 0) {
+    private final DefaultTableModel sample = new DefaultTableModel(new String[]{"Event", "URL", "Proposed user label"}, 0) {
         @Override public boolean isCellEditable(int row, int col) { return false; }
     };
+    private final DefaultTableModel ruleEvents = new DefaultTableModel(
+            new String[]{"Time", "Event", "Method", "Path", "HTTP", "User", "Detail"}, 0) {
+        @Override public boolean isCellEditable(int row, int col) { return false; }
+    };
+    private int notesTabIndex;
+    private int eventsTabIndex;
     private final JLabel status = new JLabel("Set the login route, user field, and cookie name.");
     private final JProgressBar progress = new JProgressBar(0, 100);
     private final JButton preview = new JButton("Preview");
@@ -72,12 +83,12 @@ final class HistoryLabelDialog extends JDialog {
         host.setText(anchor == null ? base.hosts() : exchange.request().httpService().host());
         scope.setSelected(anchor == null && base.inScope());
         method.setText(anchor == null ? base.identityMethod() : exchange.request().method());
-        start.setText(anchor == null ? base.identityPath() : exchange.request().pathWithoutQuery());
+        start.setText(anchor == null ? CaptureProfile.readablePath(base.identityPath()) : exchange.request().pathWithoutQuery());
         logout.setRule(base.logout());
         source.setSelectedItem(base.source());
         if (base.locator() == CaptureProfile.Locator.FIELD) setValue(field, base.expression());
         setValue(cookie, base.sessionCookie());
-        live.setSelected(base.annotate());
+        live.setSelected(defaultLiveLabeling(base));
         build();
         if (anchor != null) suggest();
     }
@@ -97,6 +108,9 @@ final class HistoryLabelDialog extends JDialog {
         fields.add(login);
         if (!profile.get().identityRequestBody().isBlank()) {
             fields.add(new JLabel("A login body condition is set in Project settings."));
+        }
+        if (anchor == null && profile.get().locator() != CaptureProfile.Locator.FIELD && !profile.get().expression().isBlank()) {
+            fields.add(new JLabel("Project settings uses " + profile.get().locator() + " extraction (" + profile.get().expression() + ")."));
         }
         fields.add(Dialogs.alignedField("User identifier source", source, "User identifier source"));
         fields.add(Dialogs.alignedField("User identifier field", field, "User identifier source"));
@@ -127,17 +141,31 @@ final class HistoryLabelDialog extends JDialog {
         var table = new JTable(sample);
         table.setFillsViewportHeight(true);
         Dialogs.usePlainTableText(table);
-        table.getColumnModel().getColumn(0).setPreferredWidth(430);
+        table.getColumnModel().getColumn(0).setPreferredWidth(90);
+        table.getColumnModel().getColumn(1).setPreferredWidth(390);
         var samplePane = new JScrollPane(table);
         samplePane.setPreferredSize(new Dimension(630, 140));
         samplePane.setBorder(BorderFactory.createTitledBorder("Preview · First 50 new notes"));
+        var eventsTable = new JTable(ruleEvents);
+        eventsTable.setFillsViewportHeight(true);
+        Dialogs.usePlainTableText(eventsTable);
+        eventsTable.getColumnModel().getColumn(0).setPreferredWidth(70);
+        eventsTable.getColumnModel().getColumn(1).setPreferredWidth(120);
+        eventsTable.getColumnModel().getColumn(2).setPreferredWidth(60);
+        eventsTable.getColumnModel().getColumn(3).setPreferredWidth(170);
+        eventsTable.getColumnModel().getColumn(4).setPreferredWidth(50);
+        eventsTable.getColumnModel().getColumn(5).setPreferredWidth(110);
+        eventsTable.getColumnModel().getColumn(6).setPreferredWidth(220);
+        var eventsPane = new JScrollPane(eventsTable);
+        eventsPane.setPreferredSize(new Dimension(630, 140));
         if (anchor != null) {
             details.addTab("Selected login exchange", anchorView.component());
-            details.addTab("Proposed notes", samplePane);
-            workspace.setBottomComponent(details);
-        } else {
-            workspace.setBottomComponent(samplePane);
         }
+        notesTabIndex = details.getTabCount();
+        details.addTab("Proposed notes", samplePane);
+        eventsTabIndex = details.getTabCount();
+        details.addTab("Login & logout events", eventsPane);
+        workspace.setBottomComponent(details);
         start.setToolTipText("Enter an exact path such as /login or a regex such as ^/login$.");
         cookie.setToolTipText("Enter the cookie name, such as session_id.");
         live.setToolTipText("Save the rule to apply it to new Proxy records.");
@@ -204,6 +232,9 @@ final class HistoryLabelDialog extends JDialog {
         if (plan != null) {
             plan = null;
             sample.setRowCount(0);
+            ruleEvents.setRowCount(0);
+            details.setTitleAt(notesTabIndex, "Proposed notes");
+            details.setTitleAt(eventsTabIndex, "Login & logout events");
             apply.setEnabled(false);
             status.setText("The rule changed. Preview again.");
         }
@@ -325,6 +356,7 @@ final class HistoryLabelDialog extends JDialog {
             boolean selectedOnly = anchor != null && onlySelected.isSelected();
             plan = null;
             sample.setRowCount(0);
+            ruleEvents.setRowCount(0);
             work("Scanning Proxy history in chronological order…", true,
                     update -> {
                         var history = api.proxy().history();
@@ -342,14 +374,47 @@ final class HistoryLabelDialog extends JDialog {
                     },
                     result -> {
                         plan = result;
-                        if (anchor != null) details.setSelectedIndex(1);
                         for (var item : result.sample()) {
-                            sample.addRow(new Object[]{item.url(), item.label()});
+                            sample.addRow(new Object[]{item.event(), item.url(), item.label()});
                         }
-                        status.setText(result.scanned() + " records · " + result.distinctUsers() + " users · "
-                                + result.changes().size() + " new notes · " + existingNotes(result.existing(), result.conflicts())
-                                + (result.undated() == 0 ? "" : " · " + result.undated() + " without timestamps skipped")
-                                + (result.limited() ? " · First 25,000 new notes" : ""));
+                        for (var event : result.events()) {
+                            ruleEvents.addRow(new Object[]{
+                                    TIME.format(Instant.ofEpochMilli(event.time())),
+                                    event.type().label(),
+                                    event.method(),
+                                    event.path(),
+                                    event.status() == 0 ? "—" : Integer.toString(event.status()),
+                                    event.user().isEmpty() ? "—" : event.user(),
+                                    event.detail()
+                            });
+                        }
+                        details.setTitleAt(notesTabIndex, "Proposed notes (" + result.changes().size() + ")");
+                        details.setTitleAt(eventsTabIndex, "Login & logout events (" + result.events().size() + ")");
+                        details.setSelectedIndex(result.changes().isEmpty() && !result.events().isEmpty()
+                                ? eventsTabIndex : notesTabIndex);
+                        var summary = result.summary();
+                        StringBuilder text = new StringBuilder();
+                        text.append(result.scanned()).append(" records · ")
+                                .append(summary.loginsMatched()).append(" logins");
+                        if (summary.loginsRejected() > 0) {
+                            text.append(" (").append(summary.loginsRejected()).append(" rejected)");
+                        }
+                        if (summary.logoutsConfirmed() > 0 || summary.logoutsRejected() > 0 || !result.profile().logout().path().isEmpty()) {
+                            text.append(" · ").append(summary.logoutsConfirmed()).append(" logouts");
+                            if (summary.logoutsRejected() > 0) {
+                                text.append(" (").append(summary.logoutsRejected()).append(" rejected)");
+                            }
+                        }
+                        text.append(" · ").append(result.distinctUsers()).append(" users · ")
+                                .append(result.changes().size()).append(" new notes · ")
+                                .append(existingNotes(result.existing(), result.conflicts()));
+                        if (result.undated() > 0) {
+                            text.append(" · ").append(result.undated()).append(" without timestamps skipped");
+                        }
+                        if (result.limited()) {
+                            text.append(" · First 25,000 new notes");
+                        }
+                        status.setText(text.toString());
                     });
         } catch (IllegalArgumentException ex) {
             status.setText(ex.getMessage());
@@ -393,7 +458,9 @@ final class HistoryLabelDialog extends JDialog {
             work("Saving session rule…", false, update -> {
                 saveProfile.save(rule);
                 return rule;
-            }, saved -> status.setText("Session rule saved to this Burp project."));
+            }, saved -> status.setText(saved.annotate()
+                    ? "Session rule saved to this Burp project. Live Proxy labeling is on."
+                    : "Session rule saved to this Burp project. Live Proxy labeling is off."));
         } catch (IllegalArgumentException ex) {
             status.setText(ex.getMessage());
         }
@@ -478,6 +545,10 @@ final class HistoryLabelDialog extends JDialog {
         task = null;
         if (worker != null) scans.cancel(worker);
         super.dispose();
+    }
+
+    static boolean defaultLiveLabeling(CaptureProfile base) {
+        return !base.hasLabelRule() || base.annotate();
     }
 
     private static String pathRule(String path) {

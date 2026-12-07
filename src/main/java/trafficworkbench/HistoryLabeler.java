@@ -13,11 +13,17 @@ import java.util.function.IntConsumer;
 
 final class HistoryLabeler {
     private static final int MAX_CHANGES = 25_000;
+    private static final int MAX_EVENTS = 250;
 
     record Change(Annotations annotations, String label) {}
-    record Example(String url, String label) {}
-    record Plan(CaptureProfile profile, List<Change> changes, List<Example> sample, int scanned, int existing,
-                int conflicts, int undated, int distinctUsers, boolean limited) {}
+    record Example(String event, String url, String label) {}
+    record RuleEvent(long time, SessionActivity.EventType type, String user, String method, String path,
+                     int status, String detail) {}
+    record RuleSummary(int loginsMatched, int loginsRejected, int logoutsConfirmed, int logoutsRejected,
+                       int sessionsRotated, int sessionsExpired, int sessionsConflicted) {}
+    record Plan(CaptureProfile profile, List<Change> changes, List<Example> sample, List<RuleEvent> events,
+                RuleSummary summary, int scanned, int existing, int conflicts, int undated, int distinctUsers,
+                boolean limited) {}
     record ApplyResult(int added, int existing, int conflicts, int failed) {}
 
     private HistoryLabeler() {}
@@ -58,9 +64,17 @@ final class HistoryLabeler {
         var changes = new ArrayList<Change>();
         var users = new java.util.HashSet<String>();
         var sample = new ArrayList<Example>(50);
+        var events = new ArrayList<RuleEvent>();
         int scanned = 0;
         int existing = 0;
         int conflicts = 0;
+        int loginsMatched = 0;
+        int loginsRejected = 0;
+        int logoutsConfirmed = 0;
+        int logoutsRejected = 0;
+        int sessionsRotated = 0;
+        int sessionsExpired = 0;
+        int sessionsConflicted = 0;
         boolean limited = false;
         boolean reachedAnchor = anchor == null;
         for (TimedEntry entry : filtered) {
@@ -73,11 +87,31 @@ final class HistoryLabeler {
                 progress.accept((int) (100L * scanned / filtered.size()));
                 java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
             }
-            String label = labeler.label(profile, entry.request(), ProxyMessages.response(record),
-                    Util.MAX_BODY_BYTES, entry.time().toEpochMilli(), entry.responseTime(), anchor == null || record == anchor);
+            var response = ProxyMessages.response(record);
+            var outcome = labeler.evaluate(profile, entry.request(), response,
+                    Util.MAX_BODY_BYTES, entry.time().toEpochMilli(), entry.responseTime(),
+                    anchor == null || record == anchor, null);
+            if (outcome.event() != null && outcome.event() != SessionActivity.EventType.SESSION_LABELED) {
+                switch (outcome.event()) {
+                    case LOGIN_MATCHED -> loginsMatched++;
+                    case LOGIN_REJECTED -> loginsRejected++;
+                    case LOGOUT_CONFIRMED -> logoutsConfirmed++;
+                    case LOGOUT_REJECTED -> logoutsRejected++;
+                    case SESSION_ROTATED -> sessionsRotated++;
+                    case SESSION_EXPIRED -> sessionsExpired++;
+                    case SESSION_CONFLICT -> sessionsConflicted++;
+                    case SESSION_LABELED -> {}
+                }
+                if (events.size() < MAX_EVENTS) {
+                    events.add(new RuleEvent(entry.time().toEpochMilli(), outcome.event(), outcome.eventUser(),
+                            entry.request().method(), entry.request().pathWithoutQuery(),
+                            response == null ? 0 : response.statusCode(), outcome.detail()));
+                }
+            }
             if (record == anchor && !labeler.hasSession()) {
                 throw new IllegalArgumentException("The selected login could not establish a session. Check the response status, identifier and cookie.");
             }
+            String label = outcome.label();
             if (label.isEmpty() || !profile.includesPath(entry.request())) continue;
             var annotations = record.annotations();
             if (annotations == null) continue;
@@ -88,14 +122,18 @@ final class HistoryLabeler {
                 if (!current.equals(label)) conflicts++;
             } else if (changes.size() < MAX_CHANGES) {
                 changes.add(new Change(annotations, label));
-                if (sample.size() < 50) sample.add(new Example(entry.request().url(), label));
+                if (sample.size() < 50) {
+                    sample.add(new Example(sampleEventLabel(outcome.event()), entry.request().url(), label));
+                }
             } else {
                 limited = true;
             }
         }
         if (!cancelled.getAsBoolean()) progress.accept(100);
-        return new Plan(profile.settings(), List.copyOf(changes), List.copyOf(sample), scanned, existing, conflicts,
-                undated, users.size(), limited);
+        var summary = new RuleSummary(loginsMatched, loginsRejected, logoutsConfirmed, logoutsRejected,
+                sessionsRotated, sessionsExpired, sessionsConflicted);
+        return new Plan(profile.settings(), List.copyOf(changes), List.copyOf(sample), List.copyOf(events), summary,
+                scanned, existing, conflicts, undated, users.size(), limited);
     }
 
     static ApplyResult apply(Plan plan, BooleanSupplier cancelled, IntConsumer progress) {
@@ -115,7 +153,10 @@ final class HistoryLabeler {
                 String notes = annotations.notes();
                 String current = UserLabeler.readNote(notes, plan.profile());
                 if (current.isEmpty()) {
-                    annotations.setNotes(UserLabeler.noteText(notes, plan.profile().notePrefix(), change.label()));
+                    String updated = UserLabeler.noteText(notes, plan.profile().notePrefix(), change.label());
+                    if (!updated.equals(notes)) {
+                        annotations.setNotes(updated);
+                    }
                     applied++;
                 } else {
                     existing++;
@@ -127,6 +168,18 @@ final class HistoryLabeler {
         }
         if (!cancelled.getAsBoolean()) progress.accept(100);
         return new ApplyResult(applied, existing, conflicts, failed);
+    }
+
+    private static String sampleEventLabel(SessionActivity.EventType event) {
+        if (event == null) return "Session";
+        return switch (event) {
+            case LOGIN_MATCHED -> "Login";
+            case LOGOUT_CONFIRMED -> "Logout";
+            case LOGOUT_REJECTED -> "Logout (unconfirmed)";
+            case SESSION_ROTATED -> "Rotated";
+            case SESSION_LABELED -> "Session";
+            default -> event.label();
+        };
     }
 
     private record TimedEntry(ProxyHttpRequestResponse record, HttpRequest request, Instant time, long responseTime) {}

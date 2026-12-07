@@ -44,6 +44,7 @@ final class ProfileDialog extends JDialog {
     private final JButton close = new JButton("Close");
     private final SaveProfile apply;
     private final Logging logging;
+    private final AutoAnnotate autoAnnotate = new AutoAnnotate(annotate, expression);
     private CaptureProfile saved;
     private boolean busy;
     private boolean closing;
@@ -168,6 +169,7 @@ final class ProfileDialog extends JDialog {
                 return profile;
             }, result -> {
                 saved = result;
+                autoAnnotate.saved(result);
                 status.setText("Profile saved to this Burp project.");
             });
         } catch (java.text.ParseException ex) {
@@ -293,23 +295,65 @@ final class ProfileDialog extends JDialog {
     }
 
     private void setProfile(CaptureProfile profile) {
-        collect.setSelected(profile.collect());
-        captureTools.select(profile.captureTools());
-        successfulOnly.setSelected(profile.successfulOnly());
-        identityPath.setText(profile.identityPath());
-        identityMethod.setText(profile.identityMethod());
-        identityRequestBody.setText(profile.identityRequestBody());
-        sessionMinutes.setValue(profile.sessionMinutes());
-        persist.setSelected(profile.persistArchive());
-        scope.setSelected(profile.inScope());
-        hosts.setText(profile.hosts());
-        path.setText(profile.path());
-        annotate.setSelected(profile.annotate());
-        source.setSelectedItem(profile.source());
-        locator.setSelectedItem(profile.locator());
-        expression.setText(profile.expression());
-        prefix.setText(profile.notePrefix());
-        cookie.setText(profile.sessionCookie());
-        logout.setRule(profile.logout());
+        autoAnnotate.load(profile, () -> {
+            collect.setSelected(profile.collect());
+            captureTools.select(profile.captureTools());
+            successfulOnly.setSelected(profile.successfulOnly());
+            identityPath.setText(profile.identityPath());
+            identityMethod.setText(profile.identityMethod());
+            identityRequestBody.setText(profile.identityRequestBody());
+            sessionMinutes.setValue(profile.sessionMinutes());
+            persist.setSelected(profile.persistArchive());
+            scope.setSelected(profile.inScope());
+            hosts.setText(profile.hosts());
+            path.setText(profile.path());
+            annotate.setSelected(profile.annotate());
+            source.setSelectedItem(profile.source());
+            locator.setSelectedItem(profile.locator());
+            expression.setText(profile.expression());
+            prefix.setText(profile.notePrefix());
+            cookie.setText(profile.sessionCookie());
+            logout.setRule(profile.logout());
+        });
+    }
+
+    static final class AutoAnnotate {
+        private final JCheckBox annotate;
+        private final JTextField expression;
+        private boolean loading;
+        private boolean manual;
+
+        AutoAnnotate(JCheckBox annotate, JTextField expression) {
+            this.annotate = annotate;
+            this.expression = expression;
+            annotate.addActionListener(event -> {
+                if (!loading) manual = true;
+            });
+            expression.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+                @Override public void insertUpdate(javax.swing.event.DocumentEvent event) { update(); }
+                @Override public void removeUpdate(javax.swing.event.DocumentEvent event) { update(); }
+                @Override public void changedUpdate(javax.swing.event.DocumentEvent event) { update(); }
+            });
+        }
+
+        void load(CaptureProfile profile, Runnable populate) {
+            loading = true;
+            try {
+                populate.run();
+                manual = profile.hasLabelRule() || profile.annotate();
+            } finally {
+                loading = false;
+            }
+        }
+
+        void saved(CaptureProfile profile) {
+            manual = profile.hasLabelRule() || profile.annotate();
+        }
+
+        private void update() {
+            if (!loading && !manual) {
+                annotate.setSelected(!expression.getText().isBlank());
+            }
+        }
     }
 }

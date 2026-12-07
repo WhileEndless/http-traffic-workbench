@@ -101,8 +101,9 @@ A cookie name can appear more than once in a message when server paths or domain
 1. Right-click a login exchange in **Proxy → HTTP history** and choose **HTTP Traffic Workbench · Use selected exchange as login**. The wizard opens that request and response and fills in the host, method, and login path.
 2. Choose **User identifier source**. The **User identifier field** list follows your Request or Response choice. The wizard shows the value it would use. If you select a field or value in a message before right-clicking, the wizard uses the selection to suggest the source and field.
 3. Choose a **Session cookie name**. The wizard shows whether the cookie was sent with the request, set by the response, or both. Optionally enter a **Logout path** such as `/logout`. Use **Logout HTTP method** to match a method such as `POST`. **Logout HTTP status** defaults to `2xx, 3xx` for new rules and also accepts specific codes such as `204, 302`.
-4. Select **Preview**. **Preview only the selected session** starts at the exact login and follows its cookie. Clear it to preview every login that matches the route. When identical history rows cannot be distinguished, preview by route is available as an explicit choice.
-5. Review the proposed notes, then select **Apply notes**. Existing labels stay in place, including labels that differ from the rule. If individual writes fail, **Apply notes** remains available for retry. Select **Save rule to project** to reuse the route and extraction settings. Enable **Label new Proxy records automatically** to apply them to future traffic.
+4. Select **Preview**. **Preview only the selected session** starts at the exact login and follows its cookie. Clear it to preview every login that matches the route. When identical history rows cannot be distinguished, preview by route is available as an explicit choice. Review **Proposed notes** and **Login & logout events** to confirm which login and logout exchanges matched or were rejected.
+5. Select **Apply notes**. Existing notes, highlight colors, and existing user labels stay in place, including labels that differ from the rule. If individual writes fail, **Apply notes** remains available for retry. Select **Save rule to project** to reuse the route and extraction settings. **Label new Proxy records automatically** starts enabled when creating a new rule; clear it if you want to save the rule without live labeling.
+6. Open the **Sessions** tab on the main extension tab to review the active login and logout rule, toggle live Proxy labeling, inspect active tracked sessions (with cookie values hidden), and monitor local in-memory login/logout activity events.
 
 Search reads these notes into the **User** column. It checks the configured **Note prefix** first, then the saved identifier field or header name. For example, a saved field named `memberReference` allows search to read an existing `memberReference:` note. Save the rule and run the search again to read those notes. With the default `User` prefix, search also recognizes existing `User Code:` and `UserCode:` notes.
 
@@ -120,7 +121,7 @@ The offline walkthrough covers cross-format searches, related identifiers, and a
 
 ## Configure and transfer a project
 
-- **Capture and storage** control scope, hosts, request path, and the optional HTTP 2xx/3xx filter. Automatic archiving and user notes start disabled.
+- **Capture and storage** control scope, hosts, request path, and the optional HTTP 2xx/3xx filter. Automatic archiving and user notes start disabled on an empty project; entering a new user identifier rule enables automatic Proxy notes unless you turn the option off.
 - **User identifier** settings control request or response priority, field name, HTTP header, or body regex, note prefix, and optional extraction path and HTTP method. A body regex uses its first capture group. Use **Test with body** to check a field name or regex against a sample.
 - **Session matching** uses the cookie name and optional end path and idle timeout. Leave the cookie name blank to label each message independently.
 - **Save to project** stores the profile in the open Burp project. **Save archive to Burp project** also persists archived request and response samples. Disk persistence for a temporary project depends on saving a Burp project file.
@@ -140,7 +141,7 @@ Search, cookie tracing, and historical labeling share a low-priority, bounded ba
 - Results use pages of **200** rows with up to **50,000** matches per search. Discovery has a separate index budget. Direct matching continues when the discovery budget runs out.
 - Historical labeling can plan up to **25,000** new notes in one pass. Apply them before running another preview for the remaining records.
 - The archive holds up to **2,000** samples or **32 MiB** of raw traffic. It retains up to ten distinct samples per user, service, and endpoint. A single sample can use up to **2 MiB**.
-- The session matcher holds up to **2,000** active mappings in memory. The live mapping is rebuilt after reloading the extension.
+- The session matcher holds up to **2,000** active mappings in memory, and the **Sessions** tab retains up to **300** recent login/logout activity events strictly in memory without raw cookie values, query strings, or message bodies. Both reset when reloading the extension.
 
 ## Verify
 

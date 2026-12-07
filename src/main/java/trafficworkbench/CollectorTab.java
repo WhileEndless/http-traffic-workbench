@@ -29,6 +29,8 @@ final class CollectorTab {
     private final SearchContextMenu menu;
     private final Supplier<CaptureProfile> profile;
     private final ProfileDialog.SaveProfile saveProfile;
+    private final SessionActivity activity;
+    private final Supplier<List<SessionActivity.ActiveSession>> activeSessions;
     private final ExchangeView exchange;
     private final Model model = new Model();
     private final JTable table = new JTable(model);
@@ -52,14 +54,23 @@ final class CollectorTab {
     private SwingWorker<?, ?> archiveTask;
     private ProfileDialog settings;
     private UserDirectoryPanel users;
+    private SessionsPanel sessions;
 
     CollectorTab(MontoyaApi api, CollectorStore store, SearchContextMenu menu,
                  Supplier<CaptureProfile> profile, ProfileDialog.SaveProfile saveProfile) {
+        this(api, store, menu, profile, saveProfile, new SessionActivity(), List::of);
+    }
+
+    CollectorTab(MontoyaApi api, CollectorStore store, SearchContextMenu menu,
+                 Supplier<CaptureProfile> profile, ProfileDialog.SaveProfile saveProfile,
+                 SessionActivity activity, Supplier<List<SessionActivity.ActiveSession>> activeSessions) {
         this.api = api;
         this.store = store;
         this.menu = menu;
         this.profile = profile;
         this.saveProfile = saveProfile;
+        this.activity = activity;
+        this.activeSessions = activeSessions;
         exchange = new ExchangeView(api);
         build(api);
         api.userInterface().applyThemeToComponent(root);
@@ -76,6 +87,12 @@ final class CollectorTab {
 
     Component uiComponent() { return root; }
 
+    void profileUpdated() {
+        if (closed) return;
+        updateStatus();
+        if (sessions != null) sessions.refresh();
+    }
+
     void close() {
         store.setListener(() -> {});
         SwingUtilities.invokeLater(() -> {
@@ -84,6 +101,7 @@ final class CollectorTab {
             if (archiveTask != null) archiveTask.cancel(true);
             if (settings != null) settings.closeOnUnload();
             users.cancel();
+            if (sessions != null) sessions.close();
         });
     }
 
@@ -114,13 +132,7 @@ final class CollectorTab {
         JButton config = new JButton("Project settings…");
         history.addActionListener(event -> menu.open(ExtractDialog.Dataset.ALL, ExtractDialog.Context.empty()));
         archive.addActionListener(event -> menu.open(ExtractDialog.Dataset.ARCHIVE, ExtractDialog.Context.empty()));
-        config.addActionListener(event -> {
-            settings = new ProfileDialog(SwingUtilities.getWindowAncestor(root), profile.get(), saveProfile, api.logging());
-            api.userInterface().applyThemeToComponent(settings.getContentPane());
-            settings.setVisible(true);
-            settings = null;
-            if (!closed) updateStatus();
-        });
+        config.addActionListener(event -> openProjectSettings());
         for (var button : List.of(history, archive, cookies, historyLabels, config)) searchRow.add(button);
         toolbar.add(searchRow);
 
@@ -189,23 +201,40 @@ final class CollectorTab {
         var userActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 4));
         userActions.add(browseUser);
         userView.add(userActions, BorderLayout.SOUTH);
+        sessions = new SessionsPanel(profile, saveProfile, activity, activeSessions,
+                () -> menu.openHistoryLabeler(null), this::openProjectSettings);
         var views = new JTabbedPane();
         views.addTab("Archive", archiveView);
         views.addTab("Users", userView);
+        views.addTab("Sessions", sessions);
         views.addChangeListener(event -> {
             if (views.getSelectedComponent() == userView) users.refresh(users.selectedUser());
+            if (views.getSelectedComponent() == sessions) sessions.refresh();
         });
         root.add(views, BorderLayout.CENTER);
         updateStatus();
     }
 
+    private void openProjectSettings() {
+        settings = new ProfileDialog(SwingUtilities.getWindowAncestor(root), profile.get(), saveProfile, api.logging());
+        api.userInterface().applyThemeToComponent(settings.getContentPane());
+        settings.setVisible(true);
+        settings = null;
+        if (!closed) profileUpdated();
+    }
+
     private void updateStatus() {
         CaptureProfile current = profile.get();
         boolean captureOn = current.collect() || !current.captureTools().isEmpty();
-        status.setText(captureOn ? current.persistArchive()
+        String capture = captureOn ? current.persistArchive()
                 ? "Capture on · Archive saved to project" : "Capture on · Temporary archive"
                 : current.persistArchive() ? "Capture off · Archive saved to project"
-                : "Capture off · Proxy history is available to search");
+                : "Capture off · Proxy history is available to search";
+        String labeling = !current.hasLabelRule() ? ""
+                : current.annotate()
+                ? " · Live labeling on" + (current.logout().configured() ? " (login + logout)" : " (login)")
+                : " · Rule saved (live labeling off)";
+        status.setText(capture + labeling);
     }
 
     private void refresh() {

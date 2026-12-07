@@ -45,6 +45,21 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
                 Source.RESPONSE_FIRST, Locator.FIELD, "", "User", "", LogoutRule.NONE, "", "", "", false, 30, Set.of());
     }
 
+    boolean hasLabelRule() {
+        return !expression.isBlank();
+    }
+
+    static String readablePath(String regex) {
+        if (regex == null || regex.isEmpty()) return "";
+        if (regex.startsWith("^\\Q") && regex.endsWith("\\E$") && regex.length() > 6) {
+            String inner = regex.substring(3, regex.length() - 3);
+            if (!inner.contains("\\E")) {
+                return inner;
+            }
+        }
+        return regex;
+    }
+
     Compiled compile() {
         Set<String> hostSet = Arrays.stream(hosts.split("[,\\s]+"))
                 .filter(host -> !host.isEmpty())

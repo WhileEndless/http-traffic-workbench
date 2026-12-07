@@ -15,6 +15,7 @@ import burp.api.montoya.proxy.http.ProxyResponseToBeSentAction;
 import javax.swing.SwingUtilities;
 import java.io.IOException;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +40,7 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
     private MontoyaApi api;
     private Persistence persistence;
     private CollectorStore store;
+    private final SessionActivity activity = new SessionActivity();
     private volatile RuntimeProfile runtime;
     private volatile CollectorTab tab;
 
@@ -73,7 +75,8 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
         api.userInterface().registerContextMenuItemsProvider(menu);
         SwingUtilities.invokeLater(() -> {
             if (closing.get()) return;
-            tab = new CollectorTab(api, store, menu, () -> runtime.profile.settings(), this::saveProfile);
+            tab = new CollectorTab(api, store, menu, () -> runtime.profile.settings(), this::saveProfile,
+                    activity, this::activeSessions);
             api.userInterface().registerSuiteTab(NAME, tab.uiComponent());
         });
         api.logging().logToOutput(NAME + " " + BuildInfo.release() + " loaded.");
@@ -94,6 +97,19 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
             runtime = new RuntimeProfile(compiled, new UserLabeler());
         }
         store.persistSoon();
+        activity.notifyChanged();
+        var view = tab;
+        if (view != null) {
+            SwingUtilities.invokeLater(view::profileUpdated);
+        }
+    }
+
+    private List<SessionActivity.ActiveSession> activeSessions() {
+        var current = runtime;
+        var settings = current.profile.settings();
+        if (settings.sessionCookie().isEmpty()) return List.of();
+        return current.labeler.activeSessions(settings.sessionCookie(), System.currentTimeMillis(),
+                settings.sessionMinutes() * 60_000L);
     }
 
     @Override
@@ -115,7 +131,7 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
                         || settings.source() == CaptureProfile.Source.REQUEST_FIRST)
                     && profile.matches(request) && profile.canIdentify(request, LIVE_BODY_LIMIT)) {
                 String label = profile.identify(request, request.query(), LIVE_BODY_LIMIT);
-                if (!label.isEmpty()) {
+                if (UserLabeler.shouldAddNote(request.annotations(), settings, label)) {
                     return ProxyRequestToBeSentAction.continueWith(request,
                             UserLabeler.addNote(request.annotations(), settings, label));
                 }
@@ -159,7 +175,7 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
             if (archive) {
                 enqueue(current, response, true, label, sent, received);
             }
-            if (included && !label.isEmpty()) {
+            if (included && UserLabeler.shouldAddNote(response.annotations(), settings, label)) {
                 return ProxyResponseToBeSentAction.continueWith(response,
                         UserLabeler.addNote(response.annotations(), settings, label));
             }
@@ -172,8 +188,8 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
     private String liveLabel(RuntimeProfile current, InterceptedResponse response, int limit, Long sent, long received) {
         // Without a send time, the response can establish its own login but cannot inherit a recorded session.
         long time = sent == null ? Long.MIN_VALUE : sent;
-        return current.labeler.label(current.profile, response.initiatingRequest(), response, limit, time,
-                Math.max(time, received), true);
+        return current.labeler.evaluate(current.profile, response.initiatingRequest(), response, limit, time,
+                Math.max(time, received), true, activity).label();
     }
 
     private void enqueue(RuntimeProfile current, InterceptedResponse response, boolean archive, String knownLabel,

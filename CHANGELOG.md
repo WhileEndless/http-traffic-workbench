@@ -1,5 +1,13 @@
 # Release notes
 
+## 1.3.0
+
+- Add a **Sessions** tab on the main extension view showing the saved login and logout rule, live labeling toggle, active tracked sessions (with raw cookie values hidden), and a bounded in-memory log of login, logout, rotation, expiration, and rejection events.
+- Show an **Event** column in historical label previews alongside a **Login & logout events** tab and summary counts so matched and rejected login/logout rules are visible before applying notes.
+- Enable automatic live Proxy labeling by default when defining a new rule in **Label history** or **Project settings**, while preserving an explicit manual pause on existing rules.
+- Preserve existing manual Proxy notes, line endings, highlight colors, and existing user labels when writing live or historical user notes.
+- Display saved exact login and logout paths in readable form in **Label history** and the **Sessions** summary, and reflect live labeling status in the main tab status bar.
+
 ## 1.2.0
 
 - Add a searchable **Users** tab for labels observed in Proxy history and saved traffic. Select a label to browse its records or use **User filter** in search.

@@ -2687,15 +2687,18 @@ final class WorkbenchTest {
                     assertTrue(button(component, "Project settings…").isEnabled());
                     assertTrue(button(component, "Trace a cookie…").isEnabled());
                     assertTrue(button(component, "Info").isEnabled());
-                    assertEquals("v1.2.0", BuildInfo.release());
+                    assertEquals("v1.3.0", BuildInfo.release());
                     var views = find(component, javax.swing.JTabbedPane.class,
                             pane -> pane.indexOfTab("Users") >= 0);
                     assertEquals("Archive", views.getTitleAt(views.getSelectedIndex()));
+                    assertTrue(views.indexOfTab("Sessions") >= 0);
                     render(component, 1050, 700, "archive");
                     views.setSelectedIndex(views.indexOfTab("Users"));
                     render(component, 1050, 700, "users-tab");
                     assertNotNull(button(views.getSelectedComponent() instanceof java.awt.Container users
                             ? users : component, "Browse user traffic"));
+                    views.setSelectedIndex(views.indexOfTab("Sessions"));
+                    render(component, 1050, 700, "sessions-tab");
                 } finally {
                     tab.close();
                     menu.close();
@@ -2704,6 +2707,237 @@ final class WorkbenchTest {
         } finally {
             store.flushAndShutdown();
         }
+    }
+
+    @Test
+    void preservesExistingNotesAndHighlightColorWhenAddingUserLabels() {
+        var settings = profile(CaptureProfile.Source.RESPONSE, "userId");
+        assertEquals("Manual note\nUser: demo-user-42",
+                UserLabeler.noteText("Manual note", "User", "demo-user-42"));
+        assertEquals("Manual note\nUser: demo-user-42",
+                UserLabeler.noteText("Manual note\n", "User", "demo-user-42"));
+        assertEquals("Line 1\r\nLine 2\r\nUser: demo-user-42",
+                UserLabeler.noteText("Line 1\r\nLine 2", "User", "demo-user-42"));
+        assertEquals("Manual note\nUser: demo-user-42",
+                UserLabeler.noteText("Manual note\nUser: demo-user-42", "User", "demo-user-42"));
+
+        var highlighted = annotationsWithHighlight("Existing check", true);
+        assertTrue(UserLabeler.shouldAddNote(highlighted, settings, "demo-user-42"));
+        var updated = UserLabeler.addNote(highlighted, settings, "demo-user-42");
+        assertEquals("Existing check\nUser: demo-user-42", updated.notes());
+        assertTrue(updated.hasHighlightColor());
+
+        var existingUser = annotationsWithHighlight("Existing check\nUser: demo-user-10", true);
+        assertFalse(UserLabeler.shouldAddNote(existingUser, settings, "demo-user-42"));
+        assertSame(existingUser, UserLabeler.addNote(existingUser, settings, "demo-user-42"));
+        assertEquals("Existing check\nUser: demo-user-10", existingUser.notes());
+
+        var manualBefore = annotations("Investigate checkout flow");
+        var manualDuring = annotations("");
+        var login = history(request("POST", "/login", "", null, Map.of(), HOST),
+                response("{\"userId\":\"demo-user-42\"}", "application/json", Map.of("Set-Cookie", "sid=s1; Path=/")),
+                manualBefore, TIME, 0);
+        var followUp = history(request("GET", "/account", "", null, Map.of(COOKIE, "s1"), HOST),
+                response("{}", "application/json", Map.of()),
+                manualDuring, TIME + 10, 0);
+        var plan = HistoryLabeler.plan(List.of(login, followUp), settings.compile(), () -> false, ignored -> {});
+        // Simulate a user manually adding a note between Preview and Apply.
+        manualDuring.setNotes("Added during review");
+        var result = HistoryLabeler.apply(plan, () -> false, ignored -> {});
+        assertEquals(2, result.added());
+        assertEquals("Investigate checkout flow\nUser: demo-user-42", manualBefore.notes());
+        assertEquals("Added during review\nUser: demo-user-42", manualDuring.notes());
+    }
+
+    @Test
+    void tracksLiveSessionActivityAndHidesRawCookieValues() {
+        var logout = new LogoutRule("^/logout$", "POST", "2xx, 302", "", "\"loggedOut\":true");
+        var settings = profile(CaptureProfile.Source.RESPONSE, "userId", Set.of(), logout).compile();
+        var labeler = new UserLabeler();
+        var activity = new SessionActivity();
+        String secretCookie = "opaque-demo-token-9988";
+        String rotatedCookie = "opaque-demo-token-7766";
+
+        var failedLoginReq = request("POST", "/login?next=dashboard", "", null, Map.of(), HOST);
+        var failedLoginResp = response("{}".getBytes(StandardCharsets.UTF_8), "application/json", Map.of(), 401);
+        var rejectedLogin = labeler.evaluate(settings, failedLoginReq, failedLoginResp,
+                Util.MAX_BODY_BYTES, TIME, TIME, true, activity);
+        assertEquals("", rejectedLogin.label());
+        assertEquals(SessionActivity.EventType.LOGIN_REJECTED, rejectedLogin.event());
+        assertTrue(rejectedLogin.detail().contains("401"));
+
+        var loginReq = request("POST", "/login?ref=synthetic", "", null, Map.of(), HOST);
+        var loginResp = response("{\"userId\":\"demo-user-42\"}", "application/json",
+                Map.of("Set-Cookie", "sid=" + secretCookie + "; Path=/"));
+        var matchedLogin = labeler.evaluate(settings, loginReq, loginResp,
+                Util.MAX_BODY_BYTES, TIME + 10, TIME + 10, true, activity);
+        assertEquals("demo-user-42", matchedLogin.label());
+        assertEquals(SessionActivity.EventType.LOGIN_MATCHED, matchedLogin.event());
+
+        var active = labeler.activeSessions(COOKIE, TIME + 20, 30 * 60_000L);
+        assertEquals(1, active.size());
+        assertEquals("demo-user-42", active.get(0).user());
+        assertEquals(COOKIE, active.get(0).cookieName());
+        assertEquals(1L, active.get(0).sessionNumber());
+
+        var normalReq = request("GET", "/account?secret=do-not-log", "", null, Map.of(COOKIE, secretCookie), HOST);
+        var normalResp = response("{}", "application/json", Map.of());
+        assertEquals("demo-user-42", labeler.evaluate(settings, normalReq, normalResp,
+                Util.MAX_BODY_BYTES, TIME + 20, TIME + 20, true, activity).label());
+
+        var rotateReq = request("POST", "/refresh", "", null, Map.of(COOKIE, secretCookie), HOST);
+        var rotateResp = response("{}", "application/json", Map.of("Set-Cookie", "sid=" + rotatedCookie + "; Path=/"));
+        var rotated = labeler.evaluate(settings, rotateReq, rotateResp,
+                Util.MAX_BODY_BYTES, TIME + 30, TIME + 30, true, activity);
+        assertEquals(SessionActivity.EventType.SESSION_ROTATED, rotated.event());
+
+        var badLogoutReq = request("POST", "/logout?tab=profile", "", null, Map.of(COOKIE, rotatedCookie), HOST);
+        var badLogoutResp = response("{\"loggedOut\":false}".getBytes(StandardCharsets.UTF_8),
+                "application/json", Map.of(), 200);
+        var rejectedLogout = labeler.evaluate(settings, badLogoutReq, badLogoutResp,
+                Util.MAX_BODY_BYTES, TIME + 40, TIME + 40, true, activity);
+        assertEquals(SessionActivity.EventType.LOGOUT_REJECTED, rejectedLogout.event());
+        assertEquals(1, labeler.activeSessions(COOKIE, TIME + 45, 30 * 60_000L).size());
+
+        var goodLogoutResp = response("{\"loggedOut\":true}".getBytes(StandardCharsets.UTF_8),
+                "application/json", Map.of(), 200);
+        var confirmedLogout = labeler.evaluate(settings, badLogoutReq, goodLogoutResp,
+                Util.MAX_BODY_BYTES, TIME + 50, TIME + 50, true, activity);
+        assertEquals("demo-user-42", confirmedLogout.label());
+        assertEquals(SessionActivity.EventType.LOGOUT_CONFIRMED, confirmedLogout.event());
+        assertTrue(labeler.activeSessions(COOKIE, TIME + 55, 30 * 60_000L).isEmpty());
+
+        var snapshot = activity.snapshot();
+        assertEquals(1L, snapshot.counters().loginsMatched());
+        assertEquals(1L, snapshot.counters().loginsRejected());
+        assertEquals(1L, snapshot.counters().logoutsConfirmed());
+        assertEquals(1L, snapshot.counters().logoutsRejected());
+        assertEquals(1L, snapshot.counters().sessionsRotated());
+        assertEquals(5L, snapshot.counters().requestsLabeled());
+        for (var event : snapshot.events()) {
+            assertFalse(event.path().contains("?"));
+            assertFalse(event.detail().contains(secretCookie));
+            assertFalse(event.detail().contains(rotatedCookie));
+            assertFalse(event.cookieName().contains(secretCookie));
+        }
+    }
+
+    @Test
+    void historyLabelerReportsLoginAndLogoutEventsInPreview() {
+        var logout = new LogoutRule("^/logout$", "POST", "2xx", "", "");
+        var settings = profile(CaptureProfile.Source.RESPONSE, "userId", Set.of(), logout).compile();
+        var failedLogin = history(request("POST", "/login", "", null, Map.of(), HOST),
+                response("{}".getBytes(StandardCharsets.UTF_8), "application/json", Map.of(), 403), "", TIME);
+        var login = history("POST", "/login", "", "demo-user-42", "", TIME + 10, HOST);
+        var account = history("GET", "/account", "s1", null, "", TIME + 20, HOST);
+        var failedLogout = history(request("POST", "/logout", "", null, Map.of(COOKIE, "s1"), HOST),
+                response("".getBytes(StandardCharsets.UTF_8), null, Map.of(), 500), "", TIME + 30);
+        var okLogout = history(request("POST", "/logout", "", null, Map.of(COOKIE, "s1"), HOST),
+                response("".getBytes(StandardCharsets.UTF_8), null, Map.of(), 204), "", TIME + 40);
+        var afterLogout = history("GET", "/account", "s1", null, "", TIME + 50, HOST);
+
+        var plan = HistoryLabeler.plan(List.of(failedLogin, login, account, failedLogout, okLogout, afterLogout),
+                settings, () -> false, ignored -> {});
+        assertEquals(1, plan.summary().loginsMatched());
+        assertEquals(1, plan.summary().loginsRejected());
+        assertEquals(1, plan.summary().logoutsConfirmed());
+        assertEquals(1, plan.summary().logoutsRejected());
+        assertEquals(4, plan.events().size());
+        assertEquals("Login", plan.sample().get(0).event());
+        assertEquals("Session", plan.sample().get(1).event());
+        assertEquals("Logout (unconfirmed)", plan.sample().get(2).event());
+        assertEquals("Logout", plan.sample().get(3).event());
+    }
+
+    @Test
+    void rendersSessionsTabRuleSummaryAndActivityOffscreen() throws Exception {
+        var logout = new LogoutRule("^\\Q/logout\\E$", "POST", "204", "", "");
+        var configured = new CaptureProfile(false, false, false, HOST, "", true,
+                CaptureProfile.Source.RESPONSE, CaptureProfile.Locator.FIELD, "userId", "User", COOKIE,
+                logout, "^\\Q/login\\E$", "POST", "", false, 30, Set.of());
+        assertEquals("/login", CaptureProfile.readablePath("^\\Q/login\\E$"));
+        assertTrue(SessionsPanel.formatLoginRule(configured).contains("POST /login"));
+        assertTrue(SessionsPanel.formatLogoutRule(configured).contains("POST /logout"));
+
+        var activity = new SessionActivity();
+        activity.recordEvent(TIME, SessionActivity.EventType.LOGIN_MATCHED, "demo-user-42", HOST,
+                "POST", "/login", 200, COOKIE, "Session #1 started from response Set-Cookie");
+        activity.recordEvent(TIME + 1000, SessionActivity.EventType.LOGOUT_CONFIRMED, "demo-user-42", HOST,
+                "POST", "/logout", 204, COOKIE, "Session ended");
+        var active = List.of(new SessionActivity.ActiveSession(1L, "demo-user-42", HOST, 443, true,
+                COOKIE, TIME, TIME + 500, Long.MAX_VALUE, 3L));
+
+        var store = new CollectorStore(persistence());
+        var api = mock(MontoyaApi.class, (name, args) -> offscreenUi());
+        try {
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                var ref = new AtomicReference<>(configured);
+                var menu = new SearchContextMenu(api, store, ref::get, ref::set);
+                var tab = new CollectorTab(api, store, menu, ref::get, ref::set, activity, () -> active);
+                try {
+                    var component = (javax.swing.JComponent) tab.uiComponent();
+                    var views = find(component, javax.swing.JTabbedPane.class,
+                            pane -> pane.indexOfTab("Sessions") >= 0);
+                    views.setSelectedIndex(views.indexOfTab("Sessions"));
+                    render(component, 1050, 720, "sessions-populated");
+                    var sessionsView = (java.awt.Container) views.getSelectedComponent();
+                    assertNotNull(button(sessionsView, "Disable live labeling"));
+                    assertNotNull(button(sessionsView, "Clear activity"));
+                    assertTrue(find(sessionsView, javax.swing.JLabel.class,
+                            label -> label.getText() != null && label.getText().contains("POST /login")) != null);
+                    assertTrue(find(sessionsView, javax.swing.JLabel.class,
+                            label -> label.getText() != null && label.getText().contains("POST /logout")) != null);
+                    assertTrue(find(sessionsView, javax.swing.JLabel.class,
+                            label -> label.getText() != null && label.getText().contains("Logins: 1")
+                                    && label.getText().contains("Logouts: 1")) != null);
+                } finally {
+                    tab.close();
+                    menu.close();
+                }
+            });
+        } finally {
+            store.flushAndShutdown();
+        }
+    }
+
+    @Test
+    void autoEnablesLiveLabelingWhenAddingANewRuleAndRespectsManualPause() throws Exception {
+        assertTrue(HistoryLabelDialog.defaultLiveLabeling(CaptureProfile.defaults()));
+        var pausedRule = new CaptureProfile(false, false, false, HOST, "", false,
+                CaptureProfile.Source.RESPONSE, CaptureProfile.Locator.FIELD, "userId", "User", COOKIE,
+                LogoutRule.NONE, "^/login$", "POST", "", false, 30, Set.of());
+        assertFalse(HistoryLabelDialog.defaultLiveLabeling(pausedRule));
+        var activeRule = profile(CaptureProfile.Source.RESPONSE, "userId");
+        assertTrue(HistoryLabelDialog.defaultLiveLabeling(activeRule));
+
+        javax.swing.SwingUtilities.invokeAndWait(() -> {
+            var annotate = new javax.swing.JCheckBox("Add user notes to Proxy history");
+            var expression = new javax.swing.JTextField(20);
+            var controller = new ProfileDialog.AutoAnnotate(annotate, expression);
+            controller.load(CaptureProfile.defaults(), () -> {
+                annotate.setSelected(false);
+                expression.setText("");
+            });
+            assertFalse(annotate.isSelected());
+            expression.setText("userId");
+            assertTrue(annotate.isSelected());
+            expression.setText("");
+            assertFalse(annotate.isSelected());
+            expression.setText("userId");
+            assertTrue(annotate.isSelected());
+            annotate.doClick();
+            assertFalse(annotate.isSelected());
+            expression.setText("accountId");
+            assertFalse(annotate.isSelected());
+
+            controller.load(pausedRule, () -> {
+                annotate.setSelected(pausedRule.annotate());
+                expression.setText(pausedRule.expression());
+            });
+            assertFalse(annotate.isSelected());
+            expression.setText("memberId");
+            assertFalse(annotate.isSelected());
+        });
     }
 
     @Test
@@ -2780,7 +3014,7 @@ final class WorkbenchTest {
                     render(info, preferred.width, preferred.height, "info");
                     assertTrue(hasLabel(info, "WhileEndless"));
                     assertTrue(hasLabel(info, "http-traffic-workbench"));
-                    assertTrue(hasLabel(info, "Version v1.2.0"));
+                    assertTrue(hasLabel(info, "Version v1.3.0"));
                     assertNotNull(button(info, "Open repository"));
                     assertNotNull(button(info, "Copy repository URL"));
 
@@ -2991,12 +3225,17 @@ final class WorkbenchTest {
     }
 
     private static Annotations annotations(String start) {
+        return annotationsWithHighlight(start, false);
+    }
+
+    private static Annotations annotationsWithHighlight(String start, boolean highlighted) {
         var notes = new AtomicReference<>(start);
         return mock(Annotations.class, (name, args) -> switch (name) {
             case "notes" -> notes.get();
-            case "hasHighlightColor" -> false;
+            case "hasNotes" -> notes.get() != null && !notes.get().isBlank();
+            case "hasHighlightColor" -> highlighted;
             case "setNotes" -> notes.getAndSet((String) args[0]);
-            case "withNotes" -> annotations((String) args[0]);
+            case "withNotes" -> annotationsWithHighlight((String) args[0], highlighted);
             default -> null;
         });
     }
