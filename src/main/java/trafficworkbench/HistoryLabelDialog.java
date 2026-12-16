@@ -44,6 +44,7 @@ final class HistoryLabelDialog extends JDialog {
     private final JComboBox<CaptureProfile.Source> source = new JComboBox<>(CaptureProfile.Source.values());
     private final JComboBox<String> field = new JComboBox<>();
     private final JComboBox<String> cookie = new JComboBox<>();
+    private final JCheckBox ignoreCookie = new JCheckBox("Track active user without cookie (ignore Set-Cookie)");
     private final JCheckBox live = new JCheckBox("Label new Proxy records automatically");
     private final DefaultTableModel sample = new DefaultTableModel(new String[]{"Event", "URL", "Proposed user label"}, 0) {
         @Override public boolean isCellEditable(int row, int col) { return false; }
@@ -80,17 +81,44 @@ final class HistoryLabelDialog extends JDialog {
         cookie.setEditable(true);
         field.setPrototypeDisplayValue("xxxxxxxxxxxxxxxxxxxxxx");
         cookie.setPrototypeDisplayValue("xxxxxxxxxxxxxxxxxxxxxx");
-        host.setText(anchor == null ? base.hosts() : exchange.request().httpService().host());
-        scope.setSelected(anchor == null && base.inScope());
-        method.setText(anchor == null ? base.identityMethod() : exchange.request().method());
-        start.setText(anchor == null ? CaptureProfile.readablePath(base.identityPath()) : exchange.request().pathWithoutQuery());
+        boolean loginAnchor = isLoginAnchor();
+        boolean logoutAnchor = isLogoutAnchor();
+        host.setText(initialHosts(base, exchange, loginAnchor, logoutAnchor));
+        scope.setSelected(anchor == null ? base.inScope() : logoutAnchor && base.inScope());
+        method.setText(loginAnchor ? exchange.request().method() : base.identityMethod());
+        start.setText(loginAnchor ? exchange.request().pathWithoutQuery() : CaptureProfile.readablePath(base.identityPath()));
         logout.setRule(base.logout());
+        if (logoutAnchor) {
+            logout.setFromExchange(exchange.request(), exchange.response());
+        }
         source.setSelectedItem(base.source());
         if (base.locator() == CaptureProfile.Locator.FIELD) setValue(field, base.expression());
         setValue(cookie, base.sessionCookie());
+        ignoreCookie.setSelected(base.ignoreSessionCookie());
         live.setSelected(defaultLiveLabeling(base));
         build();
+        updateCookieControl();
         if (anchor != null) suggest();
+    }
+
+    private boolean isLoginAnchor() {
+        return anchor != null && !anchor.isLogout();
+    }
+
+    private boolean isLogoutAnchor() {
+        return anchor != null && anchor.isLogout();
+    }
+
+    private static String initialHosts(CaptureProfile base, HttpRequestResponse exchange,
+                                       boolean loginAnchor, boolean logoutAnchor) {
+        if (loginAnchor) return exchange.request().httpService().host();
+        if (!logoutAnchor) return base.hosts();
+        String logoutHost = exchange.request().httpService().host();
+        if (base.hosts().isBlank()) return logoutHost;
+        if (base.inScope()) return base.hosts();
+        boolean covered = java.util.Arrays.stream(base.hosts().split("[,\\s]+"))
+                .anyMatch(existing -> existing.equalsIgnoreCase(logoutHost));
+        return covered ? base.hosts() : base.hosts() + ", " + logoutHost;
     }
 
     private void build() {
@@ -102,35 +130,43 @@ final class HistoryLabelDialog extends JDialog {
         target.add(Dialogs.alignedField("Host", host, "User identifier source"));
         target.add(scope, BorderLayout.EAST);
         var login = new JPanel(new BorderLayout(12, 0));
-        login.add(Dialogs.alignedField("Login path", start, "User identifier source"));
+        login.add(Dialogs.alignedField("Login URL or path", start, "User identifier source"));
         login.add(ExtractDialog.labeled("Method", method), BorderLayout.EAST);
         fields.add(target);
         fields.add(login);
         if (!profile.get().identityRequestBody().isBlank()) {
             fields.add(new JLabel("A login body condition is set in Project settings."));
         }
-        if (anchor == null && profile.get().locator() != CaptureProfile.Locator.FIELD && !profile.get().expression().isBlank()) {
+        if (!isLoginAnchor() && profile.get().locator() != CaptureProfile.Locator.FIELD && !profile.get().expression().isBlank()) {
             fields.add(new JLabel("Project settings uses " + profile.get().locator() + " extraction (" + profile.get().expression() + ")."));
         }
         fields.add(Dialogs.alignedField("User identifier source", source, "User identifier source"));
         fields.add(Dialogs.alignedField("User identifier field", field, "User identifier source"));
         fields.add(Dialogs.alignedField("Session cookie name", cookie, "User identifier source"));
+        fields.add(ignoreCookie);
         fields.addAll(logout.rows("Logout HTTP method", false));
         fields.add(live);
         if (anchor != null) {
-            fields.add(onlySelected);
+            if (isLoginAnchor()) {
+                fields.add(onlySelected);
+            }
             var selectedDetails = new JPanel(new BorderLayout(8, 0));
             selectedDetails.add(selectedStatus, BorderLayout.CENTER);
             selectedDetails.add(reloadAnchor, BorderLayout.EAST);
             fields.add(selectedDetails);
-            var hints = new JPanel(new GridLayout(0, 1, 0, 2));
-            hints.add(identifierSample);
-            hints.add(cookieSource);
-            fields.add(hints);
+            if (isLoginAnchor()) {
+                var hints = new JPanel(new GridLayout(0, 1, 0, 2));
+                hints.add(identifierSample);
+                hints.add(cookieSource);
+                fields.add(hints);
+            }
         }
         var form = Dialogs.stack(7, fields.toArray(JComponent[]::new));
         var heading = Dialogs.heading("Session labeling", anchor == null
-                ? "Define a login rule, then preview the labels." : "Choose the identifier and cookie from the selected exchange.");
+                ? "Define a login rule, then preview the labels."
+                : isLogoutAnchor()
+                ? "Review the logout route from the selected exchange, then preview or save."
+                : "Choose the identifier and cookie from the selected exchange.");
         var formScroll = new JScrollPane(Dialogs.stack(12, heading, form),
                 ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED, ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
         formScroll.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 4));
@@ -159,15 +195,16 @@ final class HistoryLabelDialog extends JDialog {
         var eventsPane = new JScrollPane(eventsTable);
         eventsPane.setPreferredSize(new Dimension(630, 140));
         if (anchor != null) {
-            details.addTab("Selected login exchange", anchorView.component());
+            details.addTab(isLogoutAnchor() ? "Selected logout exchange" : "Selected login exchange", anchorView.component());
         }
         notesTabIndex = details.getTabCount();
         details.addTab("Proposed notes", samplePane);
         eventsTabIndex = details.getTabCount();
         details.addTab("Login & logout events", eventsPane);
         workspace.setBottomComponent(details);
-        start.setToolTipText("Enter an exact path such as /login or a regex such as ^/login$.");
+        start.setToolTipText("Enter a full URL (https://...), an exact path such as /login, or a regex such as ^/login$.");
         cookie.setToolTipText("Enter the cookie name, such as session_id.");
+        ignoreCookie.setToolTipText("Label subsequent covered requests for the logged-in user until logout, next login, or idle timeout without relying on Cookie or Set-Cookie values.");
         live.setToolTipText("Save the rule to apply it to new Proxy records.");
 
         JPanel footer = new JPanel(new BorderLayout(0, 6));
@@ -216,6 +253,11 @@ final class HistoryLabelDialog extends JDialog {
             if (!loadingOptions && suggestions != null) updateFieldChoices(value(field), true);
             refreshHints();
         });
+        ignoreCookie.addActionListener(event -> {
+            invalidatePlan();
+            updateCookieControl();
+            refreshHints();
+        });
         onlySelected.addActionListener(event -> invalidatePlan());
         scope.addActionListener(event -> invalidatePlan());
         live.addActionListener(event -> invalidatePlan());
@@ -252,6 +294,19 @@ final class HistoryLabelDialog extends JDialog {
             var resolved = info.resolved();
             var exchange = resolved.exchange();
             anchorView.show(exchange);
+            if (isLogoutAnchor()) {
+                if (firstRead && resolved.item() != null) {
+                    logout.setFromExchange(exchange.request(), exchange.response());
+                    if (host.getText().isBlank()) {
+                        host.setText(exchange.request().httpService().host());
+                    }
+                }
+                selectedStatus.setText(resolved.item() != null
+                        ? "Selected logout exchange loaded. Review the logout rule and click Preview or Save."
+                        : "Logout route filled from the selected exchange.");
+                status.setText("Review the logout URL or path, then select Preview or Save rule to project.");
+                return;
+            }
             if (firstRead && resolved.item() != null) {
                 host.setText(exchange.request().httpService().host());
                 method.setText(exchange.request().method());
@@ -325,7 +380,13 @@ final class HistoryLabelDialog extends JDialog {
             identifierSample.setText("Identifier preview: " + (identifier.length() > 78
                     ? identifier.substring(0, 78) + "…" : identifier));
         }
-        cookieSource.setText("Cookie: " + suggestions.cookieLocation(value(cookie)));
+        cookieSource.setText(ignoreCookie.isSelected()
+                ? "Cookie: Ignored — tracking active user until logout or next login."
+                : "Cookie: " + suggestions.cookieLocation(value(cookie)));
+    }
+
+    private void updateCookieControl() {
+        cookie.setEnabled(editable && !ignoreCookie.isSelected());
     }
 
     private record SelectionInfo(SessionAnchor.Resolved resolved, SessionSuggestions suggestions) {}
@@ -333,9 +394,12 @@ final class HistoryLabelDialog extends JDialog {
     private CaptureProfile rule() {
         String login = start.getText().strip();
         String userField = value(field);
+        boolean ignore = ignoreCookie.isSelected();
         String cookieName = value(cookie);
-        if (login.isEmpty() || userField.isEmpty() || cookieName.isEmpty()) {
-            throw new IllegalArgumentException("Enter the login path, user identifier field, and session cookie name.");
+        if (login.isEmpty() || userField.isEmpty() || (!ignore && cookieName.isEmpty())) {
+            throw new IllegalArgumentException(ignore
+                    ? "Enter the login URL or path and the user identifier field."
+                    : "Enter the login URL or path, user identifier field, and session cookie name.");
         }
         if (!scope.isSelected() && host.getText().isBlank()) {
             throw new IllegalArgumentException("Enter a host or use Burp scope.");
@@ -345,7 +409,7 @@ final class HistoryLabelDialog extends JDialog {
                 base.path(), live.isSelected(), (CaptureProfile.Source) source.getSelectedItem(),
                 CaptureProfile.Locator.FIELD, userField, base.notePrefix(), cookieName, logout.read(HistoryLabelDialog::pathRule),
                 pathRule(login), method.getText().strip().toUpperCase(Locale.ROOT), base.identityRequestBody(),
-                base.successfulOnly(), base.sessionMinutes(), base.captureTools());
+                base.successfulOnly(), base.sessionMinutes(), base.captureTools(), ignore);
         rule.compile();
         return rule;
     }
@@ -353,7 +417,7 @@ final class HistoryLabelDialog extends JDialog {
     private void preview() {
         try {
             var rule = rule().compile();
-            boolean selectedOnly = anchor != null && onlySelected.isSelected();
+            boolean selectedOnly = isLoginAnchor() && onlySelected.isSelected();
             plan = null;
             sample.setRowCount(0);
             ruleEvents.setRowCount(0);
@@ -515,9 +579,10 @@ final class HistoryLabelDialog extends JDialog {
 
     private void setEditable(boolean enabled) {
         editable = enabled;
-        for (var component : List.of(host, scope, method, start, source, field, cookie, live, onlySelected, reloadAnchor, preview, save, close)) {
+        for (var component : List.of(host, scope, method, start, source, field, ignoreCookie, live, onlySelected, reloadAnchor, preview, save, close)) {
             component.setEnabled(enabled);
         }
+        updateCookieControl();
         logout.setEditable(enabled);
         apply.setEnabled(enabled && plan != null && !plan.changes().isEmpty());
     }
@@ -552,7 +617,7 @@ final class HistoryLabelDialog extends JDialog {
     }
 
     private static String pathRule(String path) {
-        return path.startsWith("/") ? "^" + Pattern.quote(path) + "$" : path;
+        return CaptureProfile.pathRule(path, true);
     }
 
     private static String value(JComboBox<String> box) {

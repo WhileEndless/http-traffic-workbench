@@ -18,9 +18,19 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
                       String path, boolean annotate, Source source, Locator locator,
                       String expression, String notePrefix, String sessionCookie, LogoutRule logout,
                       String identityPath, String identityMethod, String identityRequestBody, boolean successfulOnly, int sessionMinutes,
-                      Set<TrafficSource> captureTools) {
+                      Set<TrafficSource> captureTools, boolean ignoreSessionCookie) {
     CaptureProfile {
         captureTools = Set.copyOf(captureTools);
+    }
+
+    CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, String hosts,
+                   String path, boolean annotate, Source source, Locator locator,
+                   String expression, String notePrefix, String sessionCookie, LogoutRule logout,
+                   String identityPath, String identityMethod, String identityRequestBody, boolean successfulOnly, int sessionMinutes,
+                   Set<TrafficSource> captureTools) {
+        this(collect, persistArchive, inScope, hosts, path, annotate, source, locator, expression, notePrefix,
+                sessionCookie, logout, identityPath, identityMethod, identityRequestBody, successfulOnly, sessionMinutes,
+                captureTools, false);
     }
 
     enum Source {
@@ -49,6 +59,48 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
         return !expression.isBlank();
     }
 
+    boolean tracksSessions() {
+        return ignoreSessionCookie || !sessionCookie.isBlank();
+    }
+
+    static String pathRule(String input, boolean exactByDefault) {
+        String text = input == null ? "" : input.strip();
+        if (text.isEmpty()) return "";
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return "^" + Pattern.quote(extractUrlPath(text)) + "$";
+        }
+        if (exactByDefault && text.startsWith("/")) {
+            int cut = queryOrFragmentIndex(text, 0);
+            String clean = cut < 0 ? text : text.substring(0, cut);
+            return "^" + Pattern.quote(clean.isEmpty() ? "/" : clean) + "$";
+        }
+        return text;
+    }
+
+    private static String extractUrlPath(String url) {
+        try {
+            var uri = java.net.URI.create(url);
+            String rawPath = uri.getRawPath();
+            if (rawPath != null && !rawPath.isEmpty()) return rawPath;
+            return "/";
+        } catch (IllegalArgumentException ex) {
+            int schemeEnd = url.indexOf("://");
+            int pathStart = url.indexOf('/', schemeEnd + 3);
+            if (pathStart < 0) return "/";
+            int cut = queryOrFragmentIndex(url, pathStart);
+            String extracted = cut < 0 ? url.substring(pathStart) : url.substring(pathStart, cut);
+            return extracted.isEmpty() ? "/" : extracted;
+        }
+    }
+
+    private static int queryOrFragmentIndex(String text, int start) {
+        int query = text.indexOf('?', start);
+        int fragment = text.indexOf('#', start);
+        if (query < 0) return fragment;
+        return fragment < 0 ? query : Math.min(query, fragment);
+    }
+
     static String readablePath(String regex) {
         if (regex == null || regex.isEmpty()) return "";
         if (regex.startsWith("^\\Q") && regex.endsWith("\\E$") && regex.length() > 6) {
@@ -74,11 +126,14 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
         if (annotate && expression.isBlank()) {
             throw new IllegalArgumentException("Enter a user identifier field, header, or regex to add notes.");
         }
-        if (!sessionCookie.isBlank() && (expression.isBlank() || !Cookies.validName(sessionCookie))) {
+        if (!ignoreSessionCookie && !sessionCookie.isBlank() && (expression.isBlank() || !Cookies.validName(sessionCookie))) {
             throw new IllegalArgumentException("Enter a cookie name and a user identifier field, header, or regex.");
         }
-        if (!logout.path().isEmpty() && sessionCookie.isBlank()) {
-            throw new IllegalArgumentException("Enter a session cookie name to use a logout rule.");
+        if (ignoreSessionCookie && expression.isBlank()) {
+            throw new IllegalArgumentException("Enter a user identifier field, header, or regex to track sessions.");
+        }
+        if (!logout.path().isEmpty() && !tracksSessions()) {
+            throw new IllegalArgumentException("Enter a session cookie name or ignore session cookies to use a logout rule.");
         }
         if (notePrefix.isBlank() || notePrefix.contains("\n") || notePrefix.contains("\r") || notePrefix.length() > 80) {
             throw new IllegalArgumentException("Use a single line of up to 80 characters for the note prefix.");
@@ -129,6 +184,7 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
         data.setProperty("expression", expression);
         data.setProperty("notePrefix", notePrefix);
         data.setProperty("sessionCookie", sessionCookie);
+        data.setProperty("ignoreSessionCookie", Boolean.toString(ignoreSessionCookie));
         data.setProperty("endPath", logout.path());
         data.setProperty("endMethod", logout.method());
         data.setProperty("endStatuses", logout.statuses());
@@ -158,6 +214,7 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
             }
             String endPath = property(data, "endPath");
             String cookie = property(data, "sessionCookie");
+            boolean ignoreCookie = !legacy && data.containsKey("ignoreSessionCookie") && bool(data, "ignoreSessionCookie");
             LogoutRule logout;
             if (legacy) {
                 logout = endPath.isEmpty() || cookie.isBlank() ? LogoutRule.NONE : new LogoutRule(endPath, "", "any", "", "");
@@ -174,7 +231,8 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
                     legacy ? "" : property(data, "identityRequestBody"), bool(data, "successfulOnly"),
                     Integer.parseInt(property(data, "sessionMinutes")),
                     Arrays.stream(data.getProperty("captureTools", "").split(",")).filter(value -> !value.isBlank())
-                            .map(TrafficSource::valueOf).collect(Collectors.toSet()));
+                            .map(TrafficSource::valueOf).collect(Collectors.toSet()),
+                    ignoreCookie);
             profile.compile();
             return profile;
         } catch (IllegalArgumentException ex) {

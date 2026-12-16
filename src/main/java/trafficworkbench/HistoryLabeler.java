@@ -33,33 +33,27 @@ final class HistoryLabeler {
         return plan(history, profile, null, cancelled, progress);
     }
 
+    static UserLabeler seed(List<ProxyHttpRequestResponse> history, CaptureProfile.Compiled profile,
+                            BooleanSupplier cancelled) {
+        var labeler = new UserLabeler();
+        if (history == null || history.isEmpty() || !profile.settings().tracksSessions()) {
+            return labeler;
+        }
+        var collected = collectTimed(history, profile, null, cancelled);
+        for (TimedEntry entry : collected.entries()) {
+            if (cancelled.getAsBoolean()) break;
+            var response = ProxyMessages.response(entry.record());
+            labeler.evaluate(profile, entry.request(), response,
+                    Util.MAX_BODY_BYTES, entry.time().toEpochMilli(), entry.responseTime(), true, null);
+        }
+        return labeler;
+    }
+
     static Plan plan(List<ProxyHttpRequestResponse> history, CaptureProfile.Compiled profile,
                      ProxyHttpRequestResponse anchor, BooleanSupplier cancelled, IntConsumer progress) {
-        var filtered = new ArrayList<TimedEntry>();
-        int undated = 0;
-        for (var record : history) {
-            if (cancelled.getAsBoolean()) break;
-            HttpRequest request = ProxyMessages.request(record);
-            if (request != null && profile.covers(request)) {
-                var timing = record.timingData();
-                var sent = timing == null ? null : timing.timeRequestSent();
-                if (sent == null) sent = record.time();
-                var time = sent == null ? null : sent.toInstant();
-                if (time == null) {
-                    if (record == anchor) throw new IllegalArgumentException("The selected login has no timestamp.");
-                    undated++;
-                } else {
-                    var duration = timing == null ? null : timing.timeBetweenRequestSentAndEndOfResponse();
-                    if (timing != null && duration == null) duration = timing.timeBetweenRequestSentAndStartOfResponse();
-                    var completed = duration == null || duration.isNegative() ? time : time.plus(duration);
-                    long responseTime = completed.toEpochMilli();
-                    // Round up so an earlier request in the same millisecond cannot inherit a future response.
-                    if (completed.getNano() % 1_000_000 != 0) responseTime++;
-                    filtered.add(new TimedEntry(record, request, time, responseTime));
-                }
-            }
-        }
-        filtered.sort(Comparator.comparing(TimedEntry::time));
+        var collected = collectTimed(history, profile, anchor, cancelled);
+        var filtered = collected.entries();
+        int undated = collected.undated();
         var labeler = new UserLabeler();
         var changes = new ArrayList<Change>();
         var users = new java.util.HashSet<String>();
@@ -109,7 +103,9 @@ final class HistoryLabeler {
                 }
             }
             if (record == anchor && !labeler.hasSession()) {
-                throw new IllegalArgumentException("The selected login could not establish a session. Check the response status, identifier and cookie.");
+                throw new IllegalArgumentException(profile.settings().ignoreSessionCookie()
+                        ? "The selected login could not establish a session. Check the response status and identifier."
+                        : "The selected login could not establish a session. Check the response status, identifier and cookie.");
             }
             String label = outcome.label();
             if (label.isEmpty() || !profile.includesPath(entry.request())) continue;
@@ -182,5 +178,36 @@ final class HistoryLabeler {
         };
     }
 
+    private static Collected collectTimed(List<ProxyHttpRequestResponse> history, CaptureProfile.Compiled profile,
+                                          ProxyHttpRequestResponse anchor, BooleanSupplier cancelled) {
+        var filtered = new ArrayList<TimedEntry>();
+        int undated = 0;
+        for (var record : history) {
+            if (cancelled.getAsBoolean()) break;
+            HttpRequest request = ProxyMessages.request(record);
+            if (request != null && profile.covers(request)) {
+                var timing = record.timingData();
+                var sent = timing == null ? null : timing.timeRequestSent();
+                if (sent == null) sent = record.time();
+                var time = sent == null ? null : sent.toInstant();
+                if (time == null) {
+                    if (record == anchor) throw new IllegalArgumentException("The selected login has no timestamp.");
+                    undated++;
+                } else {
+                    var duration = timing == null ? null : timing.timeBetweenRequestSentAndEndOfResponse();
+                    if (timing != null && duration == null) duration = timing.timeBetweenRequestSentAndStartOfResponse();
+                    var completed = duration == null || duration.isNegative() ? time : time.plus(duration);
+                    long responseTime = completed.toEpochMilli();
+                    // Round up so an earlier request in the same millisecond cannot inherit a future response.
+                    if (completed.getNano() % 1_000_000 != 0) responseTime++;
+                    filtered.add(new TimedEntry(record, request, time, responseTime));
+                }
+            }
+        }
+        filtered.sort(Comparator.comparing(TimedEntry::time));
+        return new Collected(filtered, undated);
+    }
+
+    private record Collected(List<TimedEntry> entries, int undated) {}
     private record TimedEntry(ProxyHttpRequestResponse record, HttpRequest request, Instant time, long responseTime) {}
 }

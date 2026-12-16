@@ -203,7 +203,7 @@ final class SessionsPanel extends JPanel {
         if (sessions.isEmpty()) {
             sessionsEmpty.setText(!current.hasLabelRule()
                     ? "No login rule configured. Use Label history or Project settings to define one."
-                    : current.sessionCookie().isEmpty()
+                    : !current.tracksSessions()
                     ? "No session cookie configured. Each matching message is labeled independently."
                     : !current.annotate() && !current.collect()
                     ? "Live labeling is off. Enable live labeling to track active sessions."
@@ -250,7 +250,7 @@ final class SessionsPanel extends JPanel {
             stateValue.setText("Not configured");
         } else if (current.annotate()) {
             stateValue.setText("Live labeling on · Adding notes to Proxy history (existing notes preserved)");
-        } else if (current.collect() && !current.sessionCookie().isEmpty()) {
+        } else if (current.collect() && current.tracksSessions()) {
             stateValue.setText("Rule saved · Live Proxy notes off (tracking active for archive capture)");
         } else {
             stateValue.setText("Rule saved · Live labeling off (click Enable live labeling to track new Proxy traffic)");
@@ -301,7 +301,8 @@ final class SessionsPanel extends JPanel {
             sb.append(" · Body regex: ").append(current.identityRequestBody());
         }
         sb.append(" · Cookie: ")
-                .append(current.sessionCookie().isBlank() ? "none (stateless)" : current.sessionCookie());
+                .append(current.ignoreSessionCookie() ? "ignored (active user until logout)"
+                        : current.sessionCookie().isBlank() ? "none (stateless)" : current.sessionCookie());
         return sb.toString();
     }
 
@@ -329,7 +330,8 @@ final class SessionsPanel extends JPanel {
                 current.path(), !current.annotate(), current.source(), current.locator(),
                 current.expression(), current.notePrefix(), current.sessionCookie(), current.logout(),
                 current.identityPath(), current.identityMethod(), current.identityRequestBody(),
-                current.successfulOnly(), current.sessionMinutes(), current.captureTools());
+                current.successfulOnly(), current.sessionMinutes(), current.captureTools(),
+                current.ignoreSessionCookie());
         try {
             updated.compile();
         } catch (IllegalArgumentException ex) {

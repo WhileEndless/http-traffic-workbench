@@ -11,8 +11,17 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 
-record SessionAnchor(HttpRequestResponse exchange, CaptureProfile.Source editorSide, String selection) {
+record SessionAnchor(HttpRequestResponse exchange, CaptureProfile.Source editorSide, String selection, Kind kind) {
+    enum Kind { LOGIN, LOGOUT }
     record Resolved(ProxyHttpRequestResponse item, HttpRequestResponse exchange, boolean ambiguous) {}
+
+    SessionAnchor(HttpRequestResponse exchange, CaptureProfile.Source editorSide, String selection) {
+        this(exchange, editorSide, selection, Kind.LOGIN);
+    }
+
+    boolean isLogout() {
+        return kind == Kind.LOGOUT;
+    }
 
     Resolved resolve(List<ProxyHttpRequestResponse> history, BooleanSupplier cancelled) {
         var request = exchange.request();

@@ -35,6 +35,7 @@ final class ProfileDialog extends JDialog {
     private final JTextField expression = new JTextField(28);
     private final JTextField prefix = new JTextField(28);
     private final JTextField cookie = new JTextField(28);
+    private final JCheckBox ignoreCookie = new JCheckBox("Track active user without cookie (ignore Set-Cookie)");
     private final LogoutFields logout = new LogoutFields(false);
     private final JLabel status = new JLabel(" ");
     private final JButton save = new JButton("Save to project");
@@ -77,7 +78,7 @@ final class ProfileDialog extends JDialog {
                 row("Extraction HTTP method", identityMethod), row("Login request body regex", identityRequestBody),
                 row("Note prefix", prefix)), 1);
         addGroup(groups, group("Session matching",
-                row("Session cookie", cookie), row("Idle timeout (minutes)", sessionMinutes)), 2);
+                row("Session cookie", cookie), ignoreCookie, row("Idle timeout (minutes)", sessionMinutes)), 2);
         addGroup(groups, group("Logout", logout.rows("Logout response body regex", true).toArray(JComponent[]::new)), 3);
         var scroll = new JScrollPane(groups);
         scroll.setBorder(null);
@@ -89,8 +90,10 @@ final class ProfileDialog extends JDialog {
         persist.setToolTipText("Save raw request and response samples in the current Burp project file.");
         expression.setToolTipText("Enter a value such as userId. A regex uses the first capture group.");
         cookie.setToolTipText("Enter a cookie name such as session_id. Leave blank to label each message independently.");
+        ignoreCookie.setToolTipText("Label subsequent covered requests for the logged-in user until logout, next login, or idle timeout without relying on Cookie or Set-Cookie values.");
+        ignoreCookie.addActionListener(event -> cookie.setEnabled(!ignoreCookie.isSelected()));
         identityMethod.setToolTipText("Enter an HTTP method such as POST. Leave blank for all methods.");
-        identityPath.setToolTipText("Enter a path pattern such as ^/login$. Leave blank to search every matching path.");
+        identityPath.setToolTipText("Enter a full URL (https://...) or a path pattern such as ^/login$. Leave blank to search every matching path.");
         identityRequestBody.setToolTipText("Optional regex to identify the login operation on a shared route.");
         sessionMinutes.setToolTipText("The default is 30 minutes. Enter 0 for no timeout.");
         locator.addActionListener(event -> expression.setToolTipText(
@@ -288,10 +291,11 @@ final class ProfileDialog extends JDialog {
         return new CaptureProfile(collect.isSelected(), persist.isSelected(), scope.isSelected(), hosts.getText().strip(),
                 path.getText().strip(), annotate.isSelected(), (CaptureProfile.Source) source.getSelectedItem(),
                 (CaptureProfile.Locator) locator.getSelectedItem(), expression.getText().strip(), prefix.getText().strip(),
-                cookie.getText().strip(), logout.read(java.util.function.UnaryOperator.identity()), identityPath.getText().strip(),
+                cookie.getText().strip(), logout.read(route -> CaptureProfile.pathRule(route, false)),
+                CaptureProfile.pathRule(identityPath.getText().strip(), false),
                 identityMethod.getText().strip().toUpperCase(java.util.Locale.ROOT), identityRequestBody.getText().strip(),
                 successfulOnly.isSelected(),
-                (Integer) sessionMinutes.getValue(), captureTools.selected());
+                (Integer) sessionMinutes.getValue(), captureTools.selected(), ignoreCookie.isSelected());
     }
 
     private void setProfile(CaptureProfile profile) {
@@ -313,6 +317,8 @@ final class ProfileDialog extends JDialog {
             expression.setText(profile.expression());
             prefix.setText(profile.notePrefix());
             cookie.setText(profile.sessionCookie());
+            ignoreCookie.setSelected(profile.ignoreSessionCookie());
+            cookie.setEnabled(!profile.ignoreSessionCookie());
             logout.setRule(profile.logout());
         });
     }

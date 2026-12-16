@@ -55,6 +55,7 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
         if (profile.persistArchive()) {
             capture.execute(() -> store.addAll(persistence.loadArchive()));
         }
+        seedSessionsAsync(runtime);
         api.proxy().registerRequestHandler(this);
         api.proxy().registerResponseHandler(this);
         api.http().registerHttpHandler(new ToolTrafficCapture(() -> runtime.profile, store, capture, this::reportProxyError));
@@ -94,7 +95,9 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
         persistence.saveProfile(profile);
         var current = runtime;
         if (!current.profile.settings().equals(profile)) {
-            runtime = new RuntimeProfile(compiled, new UserLabeler());
+            var next = new RuntimeProfile(compiled, new UserLabeler());
+            runtime = next;
+            seedSessionsAsync(next);
         }
         store.persistSoon();
         activity.notifyChanged();
@@ -104,11 +107,33 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
         }
     }
 
+    private void seedSessionsAsync(RuntimeProfile target) {
+        var settings = target.profile.settings();
+        if (!settings.tracksSessions() || (!settings.annotate() && !settings.collect())
+                || api == null || api.proxy() == null) {
+            return;
+        }
+        capture.execute(() -> {
+            if (closing.get() || runtime != target) return;
+            try {
+                var seeded = HistoryLabeler.seed(api.proxy().history(), target.profile,
+                        () -> closing.get() || runtime != target);
+                if (!closing.get() && runtime == target && seeded.hasSession()) {
+                    target.labeler.mergeSeeded(seeded);
+                    activity.notifyChanged();
+                }
+            } catch (RuntimeException ex) {
+                reportProxyError(ex);
+            }
+        });
+    }
+
     private List<SessionActivity.ActiveSession> activeSessions() {
         var current = runtime;
         var settings = current.profile.settings();
-        if (settings.sessionCookie().isEmpty()) return List.of();
-        return current.labeler.activeSessions(settings.sessionCookie(), System.currentTimeMillis(),
+        if (!settings.tracksSessions()) return List.of();
+        String cookieLabel = settings.ignoreSessionCookie() ? "(ignored)" : settings.sessionCookie();
+        return current.labeler.activeSessions(cookieLabel, System.currentTimeMillis(),
                 settings.sessionMinutes() * 60_000L);
     }
 
@@ -123,14 +148,12 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
         var profile = current.profile;
         var settings = profile.settings();
         try {
-            if ((settings.annotate() || settings.collect()) && !settings.sessionCookie().isEmpty() && profile.covers(request)) {
-                current.requests.sent(request.messageId(), System.currentTimeMillis());
+            long now = System.currentTimeMillis();
+            if ((settings.annotate() || settings.collect()) && settings.tracksSessions() && profile.covers(request)) {
+                current.requests.sent(request.messageId(), now);
             }
-            if (settings.annotate() && settings.sessionCookie().isEmpty()
-                    && (settings.source() == CaptureProfile.Source.REQUEST
-                        || settings.source() == CaptureProfile.Source.REQUEST_FIRST)
-                    && profile.matches(request) && profile.canIdentify(request, LIVE_BODY_LIMIT)) {
-                String label = profile.identify(request, request.query(), LIVE_BODY_LIMIT);
+            if (settings.annotate() && profile.matches(request)) {
+                String label = current.labeler.labelForRequest(profile, request, LIVE_BODY_LIMIT, now);
                 if (UserLabeler.shouldAddNote(request.annotations(), settings, label)) {
                     return ProxyRequestToBeSentAction.continueWith(request,
                             UserLabeler.addNote(request.annotations(), settings, label));
@@ -155,18 +178,18 @@ public final class TrafficWorkbench implements BurpExtension, ProxyRequestHandle
         try {
             var settings = profile.settings();
             long received = System.currentTimeMillis();
-            Long sent = settings.sessionCookie().isEmpty() ? null : current.requests.completed(response.messageId());
+            Long sent = !settings.tracksSessions() ? null : current.requests.completed(response.messageId());
             if ((!settings.collect() && !settings.annotate()) || !profile.covers(request)) {
                 return ProxyResponseToBeSentAction.continueWith(response);
             }
             boolean included = profile.includesPath(request);
-            if (!included && settings.sessionCookie().isEmpty()) {
+            if (!included && !settings.tracksSessions()) {
                 return ProxyResponseToBeSentAction.continueWith(response);
             }
             boolean archive = included && settings.collect()
                     && (!settings.successfulOnly() || response.statusCode() >= 200 && response.statusCode() < 400);
             if (!settings.annotate()) {
-                if (archive || !settings.sessionCookie().isEmpty()) {
+                if (archive || settings.tracksSessions()) {
                     enqueue(current, response, archive, null, sent, received);
                 }
                 return ProxyResponseToBeSentAction.continueWith(response);

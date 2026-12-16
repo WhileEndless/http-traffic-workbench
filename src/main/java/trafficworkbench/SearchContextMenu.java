@@ -91,10 +91,14 @@ final class SearchContextMenu implements ContextMenuItemsProvider {
         var items = new ArrayList<Component>();
         items.add(menu);
         if ((editor != null || messages.size() == 1) && anchor != null && anchor.request() != null && anchor.request().httpService() != null) {
-            var chosen = new SessionAnchor(anchor, anchorSide, selection);
+            var chosen = new SessionAnchor(anchor, anchorSide, selection, SessionAnchor.Kind.LOGIN);
             JMenuItem settings = new JMenuItem("HTTP Traffic Workbench · Use selected exchange as login…");
             settings.addActionListener(click -> openHistoryLabeler(chosen));
             items.add(settings);
+            var logoutChosen = new SessionAnchor(anchor, anchorSide, selection, SessionAnchor.Kind.LOGOUT);
+            JMenuItem logoutItem = new JMenuItem("HTTP Traffic Workbench · Use selected exchange as logout…");
+            logoutItem.addActionListener(click -> openHistoryLabeler(logoutChosen));
+            items.add(logoutItem);
         }
         if ((editor != null || messages.size() == 1) && anchor != null && anchor.request() != null) {
             var side = anchorSide;

@@ -2687,7 +2687,7 @@ final class WorkbenchTest {
                     assertTrue(button(component, "Project settings…").isEnabled());
                     assertTrue(button(component, "Trace a cookie…").isEnabled());
                     assertTrue(button(component, "Info").isEnabled());
-                    assertEquals("v1.3.0", BuildInfo.release());
+                    assertEquals("v1.3.1", BuildInfo.release());
                     var views = find(component, javax.swing.JTabbedPane.class,
                             pane -> pane.indexOfTab("Users") >= 0);
                     assertEquals("Archive", views.getTitleAt(views.getSelectedIndex()));
@@ -2973,6 +2973,177 @@ final class WorkbenchTest {
     }
 
     @Test
+    void concurrentSlidingSetCookieDoesNotDropActiveSession() {
+        var login = history(request("POST", LOGIN, "", null, Map.of(), HOST),
+                response("{\"userId\":\"" + USER + "\"}", "application/json",
+                        Map.of("Set-Cookie", "sid=s1; Max-Age=1800; Path=/")),
+                annotations(""), TIME, 100);
+        var parallelFirst = history(request("GET", "/api/a", "", null, Map.of(COOKIE, "s1"), HOST),
+                response("{}", "application/json", Map.of("Set-Cookie", "sid=s1; Max-Age=1800; Path=/")),
+                annotations(""), TIME + 120, 100);
+        var parallelSecond = history(request("GET", "/api/b", "", null, Map.of(COOKIE, "s1"), HOST),
+                response("{}", "application/json", Map.of("Set-Cookie", "sid=s1; Max-Age=1800; Path=/")),
+                annotations(""), TIME + 130, 90);
+        var after = history("GET", "/api/c", "s1", null, "", TIME + 250, HOST);
+        var plan = HistoryLabeler.plan(List.of(login, parallelFirst, parallelSecond, after),
+                profile(CaptureProfile.Source.RESPONSE, "userId").compile(), () -> false, ignored -> {});
+        assertEquals(0, plan.summary().sessionsConflicted());
+        assertEquals(4, HistoryLabeler.apply(plan, () -> false, ignored -> {}).added());
+        assertEquals("User: " + USER, parallelFirst.annotations().notes());
+        assertEquals("User: " + USER, parallelSecond.annotations().notes());
+        assertEquals("User: " + USER, after.annotations().notes());
+    }
+
+    @Test
+    void duplicateAndClearPlusSetCookieHeadersKeepSessionAlive() {
+        var login = history("POST", LOGIN, "", USER, "", TIME, HOST);
+        var multiSetCookieHeaders = List.of(
+                mock(HttpHeader.class, (name, args) -> name.equals("name") ? "Set-Cookie" : "sid=; Path=/old; Max-Age=0"),
+                mock(HttpHeader.class, (name, args) -> name.equals("name") ? "Set-Cookie" : "sid=s2; Path=/; Max-Age=1800"));
+        var rotateResp = mock(HttpResponse.class, (name, args) -> switch (name) {
+            case "headers" -> multiSetCookieHeaders;
+            case "statusCode" -> (short) 200;
+            case "body" -> bytes(new byte[0]);
+            default -> null;
+        });
+        var rotate = history(request("POST", "/refresh", "", null, Map.of(COOKIE, "s1"), HOST),
+                rotateResp, annotations(""), TIME + 10, 5);
+        var dupSetCookieHeaders = List.of(
+                mock(HttpHeader.class, (name, args) -> name.equals("name") ? "Set-Cookie" : "sid=s2; Path=/"),
+                mock(HttpHeader.class, (name, args) -> name.equals("name") ? "Set-Cookie" : "sid=s2; Path=/api; Max-Age=1800"));
+        var dupResp = mock(HttpResponse.class, (name, args) -> switch (name) {
+            case "headers" -> dupSetCookieHeaders;
+            case "statusCode" -> (short) 200;
+            case "body" -> bytes(new byte[0]);
+            default -> null;
+        });
+        var dup = history(request("GET", "/api/one", "", null, Map.of(COOKIE, "s2"), HOST),
+                dupResp, annotations(""), TIME + 20, 5);
+        var dualIncoming = history(request("GET", "/api/two", "", null, Map.of(COOKIE, "stale; sid=s2"), HOST),
+                response("{}", "application/json", Map.of()), annotations(""), TIME + 30, 5);
+        var plan = HistoryLabeler.plan(List.of(login, rotate, dup, dualIncoming),
+                profile(CaptureProfile.Source.RESPONSE, "userId").compile(), () -> false, ignored -> {});
+        assertEquals(0, plan.summary().sessionsConflicted());
+        assertEquals(4, HistoryLabeler.apply(plan, () -> false, ignored -> {}).added());
+        assertEquals("User: " + USER, rotate.annotations().notes());
+        assertEquals("User: " + USER, dup.annotations().notes());
+        assertEquals("User: " + USER, dualIncoming.annotations().notes());
+    }
+
+    @Test
+    void cookieIndependentSessionTracksActiveUserUntilLogoutAndSupportsUrlInput() throws Exception {
+        assertEquals("^\\Q/api/logout\\E$", CaptureProfile.pathRule("https://app.example.test/api/logout?all=true", true));
+        assertEquals("^\\Q/api/logout\\E$", CaptureProfile.pathRule("https://app.example.test/api/logout?all=true", false));
+        assertEquals("^\\Q/api/logout\\E$", CaptureProfile.pathRule("/api/logout?tab=1#top", true));
+        assertEquals("^/api/logouts?$", CaptureProfile.pathRule("^/api/logouts?$", false));
+
+        var logout = new LogoutRule(CaptureProfile.pathRule("https://app.example.test/api/logout?all=true", true),
+                "POST", "", "", "");
+        var settings = new CaptureProfile(false, false, false, HOST, "", true,
+                CaptureProfile.Source.REQUEST, CaptureProfile.Locator.FIELD, "username", "User", "",
+                logout, CaptureProfile.pathRule("https://app.example.test/login?next=/", true), "POST", "",
+                false, 30, Set.of(), true);
+        assertEquals(settings, CaptureProfile.decode(settings.encode()));
+        assertTrue(SessionsPanel.formatLoginRule(settings).contains("ignored (active user until logout)"));
+
+        var login = history(request("POST", "/login", "username=alice", "application/x-www-form-urlencoded", Map.of(), HOST),
+                response("{\"ok\":true}", "application/json", Map.of()), annotations(""), TIME, 10);
+        var noCookieReq = history(request("GET", "/api/profile", "", null, Map.of(), HOST),
+                response("{}", "application/json", Map.of("Set-Cookie", "sid=; Max-Age=0")), annotations(""), TIME + 20, 10);
+        var changedCookieReq = history(request("GET", "/api/orders", "", null, Map.of(COOKIE, "random-val"), HOST),
+                response("{}", "application/json", Map.of("Set-Cookie", "sid=other-val")), annotations(""), TIME + 30, 10);
+        var logoutEx = history(request("POST", "/api/logout?all=true", "", null, Map.of(), HOST),
+                response("", null, Map.of()), annotations(""), TIME + 40, 10);
+        var afterLogout = history(request("GET", "/api/orders", "", null, Map.of(), HOST),
+                response("{}", "application/json", Map.of()), annotations(""), TIME + 55, 10);
+        var secondLogin = history(request("POST", "/login", "username=bob", "application/x-www-form-urlencoded", Map.of(), HOST),
+                response("{\"ok\":true}", "application/json", Map.of()), annotations(""), TIME + 70, 10);
+        var secondReq = history(request("GET", "/api/orders", "", null, Map.of(), HOST),
+                response("{}", "application/json", Map.of()), annotations(""), TIME + 85, 10);
+
+        var plan = HistoryLabeler.plan(List.of(login, noCookieReq, changedCookieReq, logoutEx, afterLogout, secondLogin, secondReq),
+                settings.compile(), () -> false, ignored -> {});
+        assertEquals(6, HistoryLabeler.apply(plan, () -> false, ignored -> {}).added());
+        assertEquals("User: alice", login.annotations().notes());
+        assertEquals("User: alice", noCookieReq.annotations().notes());
+        assertEquals("User: alice", changedCookieReq.annotations().notes());
+        assertEquals("User: alice", logoutEx.annotations().notes());
+        assertEquals("", afterLogout.annotations().notes());
+        assertEquals("User: bob", secondLogin.annotations().notes());
+        assertEquals("User: bob", secondReq.annotations().notes());
+    }
+
+    @Test
+    void labelsOutgoingRequestsImmediatelyAndSeedsActiveSessionsFromHistory() {
+        var cookieProfile = profile(CaptureProfile.Source.RESPONSE, "userId").compile();
+        var login = history("POST", LOGIN, "", USER, "", TIME, HOST);
+        var seeded = HistoryLabeler.seed(List.of(login), cookieProfile, () -> false);
+        var live = new UserLabeler();
+        live.mergeSeeded(seeded);
+
+        var outgoing = request("GET", "/account", "", null, Map.of(COOKIE, "s1"), HOST);
+        assertEquals(USER, live.labelForRequest(cookieProfile, outgoing, Util.MAX_BODY_BYTES, TIME + 10));
+        var logoutReq = request("POST", "/logout", "", null, Map.of(COOKIE, "s1"), HOST);
+        assertEquals(USER, live.labelForRequest(cookieProfile, logoutReq, Util.MAX_BODY_BYTES, TIME + 20));
+        live.evaluate(cookieProfile, logoutReq, response("", null, Map.of()), Util.MAX_BODY_BYTES, TIME + 20, TIME + 25, true, null);
+        assertEquals("", live.labelForRequest(cookieProfile, outgoing, Util.MAX_BODY_BYTES, TIME + 30));
+
+        var ignoreCookieProfile = new CaptureProfile(false, false, false, HOST, "", true,
+                CaptureProfile.Source.REQUEST, CaptureProfile.Locator.FIELD, "username", "User", "",
+                new LogoutRule("^/logout$", "POST", "", "", ""), "^/login$", "POST", "",
+                false, 30, Set.of(), true).compile();
+        var labeler = new UserLabeler();
+        var reqLogin = request("POST", "/login", "username=alice", "application/x-www-form-urlencoded", Map.of(), HOST);
+        assertEquals("alice", labeler.labelForRequest(ignoreCookieProfile, reqLogin, Util.MAX_BODY_BYTES, TIME));
+        labeler.evaluate(ignoreCookieProfile, reqLogin, response("{}", "application/json", Map.of()),
+                Util.MAX_BODY_BYTES, TIME, TIME + 5, true, null);
+        var nextReq = request("GET", "/dashboard", "", null, Map.of(), HOST);
+        assertEquals("alice", labeler.labelForRequest(ignoreCookieProfile, nextReq, Util.MAX_BODY_BYTES, TIME + 10));
+        assertEquals(1, labeler.activeSessions("(ignored)", TIME + 15, 30 * 60_000L).size());
+        assertEquals(HOST, labeler.activeSessions("(ignored)", TIME + 15, 30 * 60_000L).get(0).host());
+    }
+
+    @Test
+    void contextMenuOffersLogoutActionAndLogoutFieldsPopulateFromExchange() throws Exception {
+        var req = request("POST", "/api/signout?scope=all", "", null, Map.of(), HOST);
+        var resp = response(new byte[0], null, Map.of(), 204);
+        var ex = exchange(req, resp);
+        var store = new CollectorStore(persistence());
+        try {
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                var api = mock(MontoyaApi.class, (name, args) -> offscreenUi());
+                var menu = new SearchContextMenu(api, store, CaptureProfile::defaults, config -> {});
+                try {
+                    var event = mock(burp.api.montoya.ui.contextmenu.ContextMenuEvent.class, (name, args) -> switch (name) {
+                        case "messageEditorRequestResponse" -> java.util.Optional.empty();
+                        case "selectedRequestResponses" -> List.of(ex);
+                        case "toolType" -> burp.api.montoya.core.ToolType.PROXY;
+                        default -> null;
+                    });
+                    var items = menu.provideMenuItems(event);
+                    var labels = items.stream()
+                            .filter(javax.swing.JMenuItem.class::isInstance)
+                            .map(item -> ((javax.swing.JMenuItem) item).getText())
+                            .toList();
+                    assertTrue(labels.contains("HTTP Traffic Workbench · Use selected exchange as login…"));
+                    assertTrue(labels.contains("HTTP Traffic Workbench · Use selected exchange as logout…"));
+
+                    var logoutFields = new LogoutFields(true);
+                    logoutFields.setFromExchange(req, resp);
+                    var rule = logoutFields.read(path -> CaptureProfile.pathRule(path, true));
+                    assertEquals("^\\Q/api/signout\\E$", rule.path());
+                    assertEquals("POST", rule.method());
+                    assertEquals("", rule.statuses());
+                } finally {
+                    menu.close();
+                }
+            });
+        } finally {
+            store.flushAndShutdown();
+        }
+    }
+
+    @Test
     void searchAndInfoLayoutsKeepControlsSeparatedAtNarrowWidths() throws Exception {
         var store = new CollectorStore(persistence());
         var scans = new ScanQueue();
@@ -3014,7 +3185,7 @@ final class WorkbenchTest {
                     render(info, preferred.width, preferred.height, "info");
                     assertTrue(hasLabel(info, "WhileEndless"));
                     assertTrue(hasLabel(info, "http-traffic-workbench"));
-                    assertTrue(hasLabel(info, "Version v1.3.0"));
+                    assertTrue(hasLabel(info, "Version v1.3.1"));
                     assertNotNull(button(info, "Open repository"));
                     assertNotNull(button(info, "Copy repository URL"));
 

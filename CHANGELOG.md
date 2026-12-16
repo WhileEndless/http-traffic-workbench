@@ -1,5 +1,13 @@
 # Release notes
 
+## 1.3.1
+
+- Fix false session drops during concurrent requests when responses refresh the same session cookie (`Set-Cookie` sliding expiry) or combine an expired/cleared cookie header with a single active replacement value.
+- Add **Track active user without cookie (ignore Set-Cookie)** in **Label history** and **Project settings** to label covered traffic from login until logout, next login, or idle timeout without depending on `Cookie` or `Set-Cookie` values.
+- Label live Proxy requests immediately as they are sent (`handleRequestToBeSent`) for active sessions and request-side logins instead of waiting for the response, and seed active live sessions from Proxy history when saving a rule or loading the extension.
+- Add **HTTP Traffic Workbench · Use selected exchange as logout…** to the Burp context menu to pre-fill the logout route, method, and status directly from a selected logout exchange.
+- Accept full URLs (`https://...`), paths with query strings, exact paths, or regexes in **Login URL or path** and **Logout URL or path** fields.
+
 ## 1.3.0
 
 - Add a **Sessions** tab on the main extension view showing the saved login and logout rule, live labeling toggle, active tracked sessions (with raw cookie values hidden), and a bounded in-memory log of login, logout, rotation, expiration, and rejection events.
