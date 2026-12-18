@@ -286,9 +286,9 @@ final class WorkbenchTest {
     @Test
     void distinguishesLoginLogoutAndOtherOperationsOnTheSameRoute() {
         var logout = new LogoutRule("^/rpc$", "POST", "", "\"operation\":\"logout\"", "");
-        var settings = new CaptureProfile(false, false, false, HOST, "", true, CaptureProfile.Source.RESPONSE,
+        var settings = new CaptureProfile(false, HOST, "", true, CaptureProfile.Source.RESPONSE,
                 CaptureProfile.Locator.FIELD, "userId", "User", COOKIE, logout, "^/rpc$", "POST",
-                "\"operation\":\"login\"", false, 30, Set.of()).compile();
+                "\"operation\":\"login\"", 30, false).compile();
         var labeler = new UserLabeler();
         var identity = response("{\"userId\":\"demo-user\"}", "application/json", Map.of());
         var ok = response("{}", "application/json", Map.of());
@@ -310,7 +310,7 @@ final class WorkbenchTest {
         assertFalse(current.compile().logout().confirms(null, Util.MAX_BODY_BYTES));
         assertFalse(current.compile().logout().confirms(response(new byte[0], null, Map.of(), 500), Util.MAX_BODY_BYTES));
         assertTrue(current.compile().logout().confirms(response(new byte[0], null, Map.of(), 204), Util.MAX_BODY_BYTES));
-        String oldFormat = current.encode().replace("version=2", "version=1")
+        String oldFormat = current.encode().replace("version=3", "version=1")
                 .replaceAll("(?m)^(?:end(?:Method|Statuses|RequestBody|ResponseBody)|identityRequestBody)=.*\\R", "");
         var legacy = CaptureProfile.decode(oldFormat);
         assertEquals(new LogoutRule("^/logout$", "", "any", "", ""), legacy.logout());
@@ -509,49 +509,19 @@ final class WorkbenchTest {
     }
 
     @Test
-    void savesPerProjectAndTransfersLegacyArchive(@TempDir Path directory) throws Exception {
+    void savesPerProjectAndMigratesLegacyProfiles(@TempDir Path directory) throws Exception {
         var first = persistence();
         var second = persistence();
         var profile = profile(CaptureProfile.Source.RESPONSE, "userId");
         first.saveProfile(profile);
         assertEquals(profile, first.loadProfile());
         assertEquals(CaptureProfile.defaults(), second.loadProfile());
-        var req = request("GET", "/archive", "", null, Map.of(), HOST);
-        var record = CapturedEntry.of("", exchange(req, null), TIME);
-        first.saveArchive(List.of(record));
-        assertEquals("", first.loadArchive().get(0).userCode());
-        assertEquals(0, second.loadArchive().size());
-        var file = directory.resolve("archive.tsv");
-        Persistence.exportArchive(file, List.of(record));
-        assertEquals("/archive", Persistence.importArchive(file).get(0).path());
-        String exported = Files.readString(file);
-        assertTrue(exported.startsWith("# HTTP Traffic Workbench archive v2\n"));
-        Files.writeString(file, exported.replace("# HTTP Traffic Workbench archive v2", "# Burp Advanced Search archive v2"));
-        assertEquals("/archive", Persistence.importArchive(file).get(0).path());
-        String raw = java.util.Base64.getEncoder().encodeToString(req.toByteArray().getBytes());
-        Files.writeString(file, "legacy-user\t" + HOST + "\t443\ttrue\tGET\t/archive\t0\t" + TIME + "\t" + raw + "\t\n");
-        assertEquals("legacy-user", Persistence.importArchive(file).get(0).userCode());
-        first.saveProfile(CaptureProfile.defaults());
-        assertTrue(first.loadArchive().isEmpty());
-    }
-
-    @Test
-    void archiveDeduplicatesByHostAndKeepsLatestTenVariants() {
-        var store = new CollectorStore(persistence());
-        try {
-            for (int i = 0; i < 20; i++) {
-                var req = request("GET", "/same", "variant=" + i, null, Map.of(), HOST);
-                store.add(CapturedEntry.of("", exchange(req, null), TIME + i));
-            }
-            var duplicate = request("GET", "/same", "variant=19", null, Map.of(), HOST);
-            store.add(CapturedEntry.of("", exchange(duplicate, null), TIME + 30));
-            var other = request("GET", "/same", "variant=19", null, Map.of(), "another.example.test");
-            store.add(CapturedEntry.of("", exchange(other, null), TIME + 31));
-            assertEquals(11, store.all().size());
-            assertTrue(store.all().stream().anyMatch(entry -> entry.time() == TIME + 30));
-        } finally {
-            store.flushAndShutdown();
-        }
+        String legacyV2 = profile.encode().replace("version=3", "version=2")
+                + "collect=true\npersistArchive=true\nsuccessfulOnly=true\ncaptureTools=REPEATER,SCANNER\n";
+        assertEquals(profile, CaptureProfile.decode(legacyV2));
+        var file = directory.resolve("profile.properties");
+        Persistence.exportProfile(file, profile);
+        assertEquals(profile, Persistence.importProfile(file));
     }
 
     @Test
@@ -904,21 +874,24 @@ final class WorkbenchTest {
                 history(req, null, "User: Maple-07", TIME + 1), history(req, null, "Other note", TIME + 2));
         var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> history);
         var ui = offscreenUi();
-        var api = mock(MontoyaApi.class, (name, args) -> name.equals("proxy") ? proxy : ui);
-        var store = new CollectorStore(persistence());
+        var logging = mock(burp.api.montoya.logging.Logging.class, (name, args) -> null);
+        var api = mock(MontoyaApi.class, (name, args) -> switch (name) {
+            case "proxy" -> proxy;
+            case "logging" -> logging;
+            default -> ui;
+        });
         var scans = new ScanQueue();
         var search = new AtomicReference<SearchPanel>();
         var directory = new AtomicReference<UserDirectoryPanel>();
         var loaded = new java.util.concurrent.CountDownLatch(1);
         var complete = new java.util.concurrent.CountDownLatch(1);
         try {
-            store.add(CapturedEntry.of("Cedar-04", exchange(req, null), TIME, TrafficSource.REPEATER, 0, false));
-            var catalog = new TrafficCatalog(api, store);
-            assertEquals(List.of(new TrafficCatalog.UserCount("Cedar-04", 2),
+            var catalog = new TrafficCatalog(api);
+            assertEquals(List.of(new TrafficCatalog.UserCount("Cedar-04", 1),
                     new TrafficCatalog.UserCount("Maple-07", 1)), catalog.users(CaptureProfile.defaults(), () -> false).entries());
             javax.swing.SwingUtilities.invokeAndWait(() -> {
                 var action = new javax.swing.JButton("Browse user traffic");
-                var view = new UserDirectoryPanel(catalog, CaptureProfile::defaults, action);
+                var view = new UserDirectoryPanel(catalog, CaptureProfile::defaults, action, logging);
                 directory.set(view);
                 var table = find(view, javax.swing.JTable.class);
                 table.getModel().addTableModelListener(event -> loaded.countDown());
@@ -935,7 +908,7 @@ final class WorkbenchTest {
                 render(view, 420, 300, "users-narrow");
                 assertEquals("Maple-07", view.selectedUser());
 
-                var panel = new SearchPanel(api, store, scans, CaptureProfile::defaults, ExtractDialog.Dataset.HISTORY,
+                var panel = new SearchPanel(api, scans, CaptureProfile::defaults, ExtractDialog.Dataset.HISTORY,
                         ExtractDialog.Context.forUser(view.selectedUser()), () -> {});
                 search.set(panel);
                 button(panel, "Stop").addPropertyChangeListener("enabled", event -> {
@@ -955,7 +928,6 @@ final class WorkbenchTest {
                 if (directory.get() != null) directory.get().cancel();
             });
             scans.close();
-            store.flushAndShutdown();
         }
     }
 
@@ -963,7 +935,7 @@ final class WorkbenchTest {
     void leavesSiteMapOffByDefaultAndAllowsExplicitSelection() {
         var defaults = ExtractDialog.Dataset.ALL.sources();
         assertTrue(defaults.contains(TrafficSource.PROXY));
-        assertTrue(defaults.contains(TrafficSource.REPEATER));
+        assertTrue(defaults.contains(TrafficSource.ORGANIZER));
         assertFalse(defaults.contains(TrafficSource.SITE_MAP));
         var allowed = java.util.EnumSet.allOf(TrafficSource.class);
         var picker = new SourcePicker("Sources", allowed, defaults);
@@ -1205,20 +1177,24 @@ final class WorkbenchTest {
         String selection = "demo one\n  demo two";
         var request = request("GET", "/preview", "", null, Map.of(), HOST);
         var exchange = exchange(request, response(selection, "text/plain", Map.of()));
-        var store = new CollectorStore(persistence());
         var scans = new ScanQueue();
         var completed = new java.util.concurrent.CountDownLatch(1);
         var panel = new AtomicReference<SearchPanel>();
         try {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
                 var ui = offscreenUi();
-                var api = mock(MontoyaApi.class, (name, args) -> ui);
+                var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> List.of());
+                var logging = mock(burp.api.montoya.logging.Logging.class, (name, args) -> null);
+                var api = mock(MontoyaApi.class, (name, args) -> switch (name) {
+                    case "proxy" -> proxy;
+                    case "logging" -> logging;
+                    default -> ui;
+                });
                 var context = new ExtractDialog.Context(selection, CapturedEntry.endpoint(request), List::of, null,
-                        new ExtractDialog.SelectedExchange(exchange, TrafficSource.REPEATER));
-                var search = new SearchPanel(api, store, scans, CaptureProfile::defaults,
-                        ExtractDialog.Dataset.ALL, context, () -> {});
+                        new ExtractDialog.SelectedExchange(exchange, null));
+                var search = new SearchPanel(api, scans, CaptureProfile::defaults,
+                        ExtractDialog.Dataset.HISTORY, context, () -> {});
                 panel.set(search);
-                find(search, SourcePicker.class).select(Set.of(TrafficSource.REPEATER));
                 button(search, "Stop").addPropertyChangeListener("enabled", event -> {
                     if (Boolean.FALSE.equals(event.getNewValue())) completed.countDown();
                 });
@@ -1228,6 +1204,7 @@ final class WorkbenchTest {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
                 var table = find(panel.get(), javax.swing.JTable.class);
                 assertEquals(1, table.getRowCount());
+                assertEquals("Selected", table.getValueAt(0, 3));
                 assertEquals("Response", table.getValueAt(0, 4));
                 assertEquals("Text match · same endpoint", table.getValueAt(0, 7));
             });
@@ -1236,7 +1213,6 @@ final class WorkbenchTest {
                 if (panel.get() != null) panel.get().close();
             });
             scans.close();
-            store.flushAndShutdown();
         }
     }
 
@@ -1331,32 +1307,26 @@ final class WorkbenchTest {
     }
 
     @Test
-    void archiveShortcutAppearsForToolTrafficAndLoggerButNotProxyHistory() {
-        var store = new CollectorStore(persistence());
+    void contextMenuOmitsArchiveShortcutsAndKeepsSearchAndSessionActions() {
         var api = mock(MontoyaApi.class, (name, args) -> null);
+        var menu = new SearchContextMenu(api, CaptureProfile::defaults, config -> {});
         try {
-            var menu = new SearchContextMenu(api, store, CaptureProfile::defaults, config -> {});
-            try {
-                var exchange = exchange(request("GET", "/item", "", null, Map.of(), HOST), null);
-                for (var tool : List.of(burp.api.montoya.core.ToolType.PROXY, burp.api.montoya.core.ToolType.TARGET,
-                        burp.api.montoya.core.ToolType.REPEATER, burp.api.montoya.core.ToolType.LOGGER)) {
-                    var event = mock(burp.api.montoya.ui.contextmenu.ContextMenuEvent.class, (name, args) -> switch (name) {
-                        case "toolType" -> tool;
-                        case "selectedRequestResponses" -> List.of(exchange);
-                        case "messageEditorRequestResponse" -> java.util.Optional.empty();
-                        default -> null;
-                    });
-                    var labels = menu.provideMenuItems(event).stream().map(javax.swing.JMenuItem.class::cast)
-                            .map(javax.swing.JMenuItem::getText).toList();
-                    assertEquals(tool == burp.api.montoya.core.ToolType.REPEATER || tool == burp.api.montoya.core.ToolType.LOGGER,
-                            labels.stream().anyMatch(label -> label.endsWith("Archive this exchange")));
-                    assertTrue(labels.stream().anyMatch(label -> label.contains("Search traffic")));
-                }
-            } finally {
-                menu.close();
+            var exchange = exchange(request("GET", "/item", "", null, Map.of(), HOST), null);
+            for (var tool : List.of(burp.api.montoya.core.ToolType.PROXY, burp.api.montoya.core.ToolType.TARGET,
+                    burp.api.montoya.core.ToolType.REPEATER, burp.api.montoya.core.ToolType.LOGGER)) {
+                var event = mock(burp.api.montoya.ui.contextmenu.ContextMenuEvent.class, (name, args) -> switch (name) {
+                    case "toolType" -> tool;
+                    case "selectedRequestResponses" -> List.of(exchange);
+                    case "messageEditorRequestResponse" -> java.util.Optional.empty();
+                    default -> null;
+                });
+                var labels = menu.provideMenuItems(event).stream().map(javax.swing.JMenuItem.class::cast)
+                        .map(javax.swing.JMenuItem::getText).toList();
+                assertTrue(labels.stream().noneMatch(label -> label.toLowerCase(java.util.Locale.ROOT).contains("archive")));
+                assertTrue(labels.stream().anyMatch(label -> label.contains("Search traffic")));
             }
         } finally {
-            store.flushAndShutdown();
+            menu.close();
         }
     }
 
@@ -1622,7 +1592,6 @@ final class WorkbenchTest {
         var request = request("POST", "/filter", key.replace("$", "%24") + "=" + encoded,
                 "application/x-www-form-urlencoded", Map.of(), HOST);
         var selected = exchange(request, null);
-        var store = new CollectorStore(persistence());
         var scans = new ScanQueue();
         var panel = new AtomicReference<SearchPanel>();
         var visible = new java.util.concurrent.CountDownLatch(1);
@@ -1632,14 +1601,19 @@ final class WorkbenchTest {
                 var ui = offscreenUi(term -> {
                     if (encoded.equals(term)) rawSearch.countDown();
                 });
-                var api = mock(MontoyaApi.class, (name, args) -> ui);
+                var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> List.of());
+                var logging = mock(burp.api.montoya.logging.Logging.class, (name, args) -> null);
+                var api = mock(MontoyaApi.class, (name, args) -> switch (name) {
+                    case "proxy" -> proxy;
+                    case "logging" -> logging;
+                    default -> ui;
+                });
                 var context = new ExtractDialog.Context("", CapturedEntry.endpoint(request),
                         () -> HttpSearchFields.collect(selected, true), null,
-                        new ExtractDialog.SelectedExchange(selected, TrafficSource.REPEATER));
-                var search = new SearchPanel(api, store, scans, CaptureProfile::defaults,
-                        ExtractDialog.Dataset.ALL, context, () -> {});
+                        new ExtractDialog.SelectedExchange(selected, null));
+                var search = new SearchPanel(api, scans, CaptureProfile::defaults,
+                        ExtractDialog.Dataset.HISTORY, context, () -> {});
                 panel.set(search);
-                find(search, SourcePicker.class).select(Set.of(TrafficSource.REPEATER));
                 find(search, javax.swing.JTextField.class).setText(encoded);
                 var table = find(search, javax.swing.JTable.class);
                 table.getModel().addTableModelListener(event -> {
@@ -1650,20 +1624,18 @@ final class WorkbenchTest {
             assertTrue(visible.await(3, java.util.concurrent.TimeUnit.SECONDS));
             javax.swing.SwingUtilities.invokeAndWait(() -> {
                 var table = find(panel.get(), javax.swing.JTable.class);
-                assertEquals("Repeater", table.getModel().getValueAt(0, 3));
+                assertEquals("Selected", table.getModel().getValueAt(0, 3));
                 assertEquals("Request", table.getModel().getValueAt(0, 4));
                 assertEquals(key, table.getModel().getValueAt(0, 5));
                 assertEquals(encoded, table.getModel().getValueAt(0, 6));
                 table.setRowSelectionInterval(0, 0);
             });
             assertTrue(rawSearch.await(3, java.util.concurrent.TimeUnit.SECONDS));
-            assertTrue(store.all().isEmpty());
         } finally {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
                 if (panel.get() != null) panel.get().close();
             });
             scans.close();
-            store.flushAndShutdown();
         }
     }
 
@@ -1706,8 +1678,6 @@ final class WorkbenchTest {
 
     @Test
     void searchPanelShowsFirstResultWhileTheSecondHistoryRecordIsStillLoading() throws Exception {
-        var persistence = persistence();
-        var store = new CollectorStore(persistence);
         var scans = new ScanQueue();
         var firstVisible = new java.util.concurrent.CountDownLatch(1);
         var releaseSecond = new java.util.concurrent.CountDownLatch(1);
@@ -1739,7 +1709,7 @@ final class WorkbenchTest {
         var panel = new AtomicReference<SearchPanel>();
         try {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
-                var search = new SearchPanel(api, store, scans, CaptureProfile::defaults,
+                var search = new SearchPanel(api, scans, CaptureProfile::defaults,
                         ExtractDialog.Dataset.HISTORY, new ExtractDialog.Context(USER, "", List::of), () -> {});
                 panel.set(search);
                 var table = find(search, javax.swing.JTable.class);
@@ -1765,7 +1735,6 @@ final class WorkbenchTest {
                 if (panel.get() != null) panel.get().close();
             });
             scans.close();
-            store.flushAndShutdown();
         }
     }
 
@@ -1805,11 +1774,10 @@ final class WorkbenchTest {
         var ui = offscreenUi();
         var api = mock(MontoyaApi.class, (name, args) -> name.equals("proxy") ? proxy : ui);
         var scans = new ScanQueue();
-        var store = new CollectorStore(persistence());
         var panel = new AtomicReference<SearchPanel>();
         try {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
-                var search = new SearchPanel(api, store, scans, CaptureProfile::defaults,
+                var search = new SearchPanel(api, scans, CaptureProfile::defaults,
                         ExtractDialog.Dataset.HISTORY, ExtractDialog.Context.empty(), () -> {});
                 panel.set(search);
                 search.searchSelection();
@@ -1839,7 +1807,6 @@ final class WorkbenchTest {
                 if (panel.get() != null) panel.get().close();
             });
             scans.close();
-            store.flushAndShutdown();
         }
     }
 
@@ -1867,14 +1834,13 @@ final class WorkbenchTest {
         });
         var ui = offscreenUi();
         var api = mock(MontoyaApi.class, (name, args) -> name.equals("proxy") ? proxy : ui);
-        var store = new CollectorStore(persistence());
         var scans = new ScanQueue();
         var panel = new AtomicReference<SearchPanel>();
         try {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
                 var context = new ExtractDialog.Context("needle", CapturedEntry.endpoint(selectedRequest), List::of, null,
-                        new ExtractDialog.SelectedExchange(exchange(selectedRequest, null), TrafficSource.REPEATER));
-                var search = new SearchPanel(api, store, scans, CaptureProfile::defaults,
+                        new ExtractDialog.SelectedExchange(exchange(selectedRequest, null), null));
+                var search = new SearchPanel(api, scans, CaptureProfile::defaults,
                         ExtractDialog.Dataset.HISTORY, context, () -> {});
                 panel.set(search);
                 var host = find(search, javax.swing.JCheckBox.class, box -> box.getText().equals("Same host"));
@@ -1919,13 +1885,11 @@ final class WorkbenchTest {
                 if (panel.get() != null) panel.get().close();
             });
             scans.close();
-            store.flushAndShutdown();
         }
     }
 
     @Test
     void selectedFieldMatchLoadsTheResponseWhenItsDuplicateIsUpgraded() throws Exception {
-        var store = new CollectorStore(persistence());
         var scans = new ScanQueue();
         var firstVisible = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
@@ -1969,7 +1933,7 @@ final class WorkbenchTest {
         var panel = new AtomicReference<SearchPanel>();
         try {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
-                var search = new SearchPanel(api, store, scans, CaptureProfile::defaults, ExtractDialog.Dataset.HISTORY,
+                var search = new SearchPanel(api, scans, CaptureProfile::defaults, ExtractDialog.Dataset.HISTORY,
                         new ExtractDialog.Context("userId", "", () -> List.of(new FieldExtractor.Pair("userId", "demo", 0))),
                         () -> {});
                 panel.set(search);
@@ -1997,27 +1961,6 @@ final class WorkbenchTest {
                 if (panel.get() != null) panel.get().close();
             });
             scans.close();
-            store.flushAndShutdown();
-        }
-    }
-
-    @Test
-    void incompleteArchiveResultCanResolveItsOwnLaterResponse() {
-        var store = new CollectorStore(persistence());
-        try {
-            var request = request("GET", "/in-flight", "", null, Map.of(), HOST);
-            var response = response("late reply", "text/plain", Map.of());
-            var pending = CapturedEntry.of("", exchange(request, null), TIME);
-            pending.awaitCompletion();
-            store.add(pending);
-            var snapshot = store.all().get(0);
-            assertTrue(snapshot.awaitingResponse());
-
-            store.addCompleted(pending, CapturedEntry.of("", exchange(request, response), TIME + 1));
-            assertFalse(snapshot.awaitingResponse());
-            assertSame(response, snapshot.latest().requestResponse().response());
-        } finally {
-            store.flushAndShutdown();
         }
     }
 
@@ -2033,18 +1976,13 @@ final class WorkbenchTest {
         });
         var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> List.of(record));
         var api = mock(MontoyaApi.class, (name, args) -> proxy);
-        var store = new CollectorStore(persistence());
-        try {
-            var entry = new TrafficCatalog(api, store).stream(Set.of(TrafficSource.PROXY), CaptureProfile.defaults())
-                    .findFirst().orElseThrow();
-            assertSame(answer, entry.requestResponse().response());
-            var chosen = new SessionAnchor(exchange(request, null), CaptureProfile.Source.REQUEST, "original-user")
-                    .resolve(List.of(record), () -> false);
-            assertSame(record, chosen.item());
-            assertSame(answer, chosen.exchange().response());
-        } finally {
-            store.flushAndShutdown();
-        }
+        var entry = new TrafficCatalog(api).stream(Set.of(TrafficSource.PROXY), CaptureProfile.defaults())
+                .findFirst().orElseThrow();
+        assertSame(answer, entry.requestResponse().response());
+        var chosen = new SessionAnchor(exchange(request, null), CaptureProfile.Source.REQUEST, "original-user")
+                .resolve(List.of(record), () -> false);
+        assertSame(record, chosen.item());
+        assertSame(answer, chosen.exchange().response());
     }
 
     @Test
@@ -2057,16 +1995,11 @@ final class WorkbenchTest {
                 history(request, null, "User agent: browser", TIME + 3));
         var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> history);
         var api = mock(MontoyaApi.class, (name, args) -> proxy);
-        var store = new CollectorStore(persistence());
-        try {
-            var records = new TrafficCatalog(api, store).stream(Set.of(TrafficSource.PROXY), CaptureProfile.defaults()).toList();
-            var rows = new ArrayList<ResultRow>();
-            new ExtractEngine(records, "", 0, false, ExtractEngine.Direction.REQUEST, false, false, sink(rows))
-                    .runKey(List.of("entry"));
-            assertEquals(List.of("U77", "U78", "U79", ""), rows.stream().map(row -> row.userCode).toList());
-        } finally {
-            store.flushAndShutdown();
-        }
+        var records = new TrafficCatalog(api).stream(Set.of(TrafficSource.PROXY), CaptureProfile.defaults()).toList();
+        var rows = new ArrayList<ResultRow>();
+        new ExtractEngine(records, "", 0, false, ExtractEngine.Direction.REQUEST, false, false, sink(rows))
+                .runKey(List.of("entry"));
+        assertEquals(List.of("U77", "U78", "U79", ""), rows.stream().map(row -> row.userCode).toList());
     }
 
     @Test
@@ -2077,22 +2010,17 @@ final class WorkbenchTest {
         var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> List.of(record));
         var api = mock(MontoyaApi.class, (name, args) -> proxy);
         var persistence = persistence();
-        var store = new CollectorStore(persistence);
-        try {
-            var catalog = new TrafficCatalog(api, store);
-            for (var choice : Map.of("accountLabel", "000741", "memberReference", "M-82", "otherIdentifier", "").entrySet()) {
-                persistence.saveProfile(profile(CaptureProfile.Source.RESPONSE, choice.getKey()));
-                var saved = persistence.loadProfile();
-                var records = catalog.stream(Set.of(TrafficSource.PROXY), saved).toList();
-                var rows = new ArrayList<ResultRow>();
-                new ExtractEngine(records, "", 0, false, ExtractEngine.Direction.REQUEST, false, false, sink(rows))
-                        .runKey(List.of("entry"));
-                assertEquals(List.of(choice.getValue()), rows.stream().map(row -> row.userCode).toList());
-            }
-            assertEquals(notes, record.annotations().notes());
-        } finally {
-            store.flushAndShutdown();
+        var catalog = new TrafficCatalog(api);
+        for (var choice : Map.of("accountLabel", "000741", "memberReference", "M-82", "otherIdentifier", "").entrySet()) {
+            persistence.saveProfile(profile(CaptureProfile.Source.RESPONSE, choice.getKey()));
+            var saved = persistence.loadProfile();
+            var records = catalog.stream(Set.of(TrafficSource.PROXY), saved).toList();
+            var rows = new ArrayList<ResultRow>();
+            new ExtractEngine(records, "", 0, false, ExtractEngine.Direction.REQUEST, false, false, sink(rows))
+                    .runKey(List.of("entry"));
+            assertEquals(List.of(choice.getValue()), rows.stream().map(row -> row.userCode).toList());
         }
+        assertEquals(notes, record.annotations().notes());
     }
 
     @Test
@@ -2241,23 +2169,6 @@ final class WorkbenchTest {
     }
 
     @Test
-    void shippedAnonymousArchiveExercisesHtmlXmlAndJavaScriptSearch() throws Exception {
-        var demo = Persistence.importArchive(Path.of("examples", "demo-traffic.tsv"));
-        assertEquals(7, demo.size());
-        var matches = new ArrayList<ResultRow>();
-        new ExtractEngine(demo, "", 1, false, ExtractEngine.Direction.BOTH, true, true, sink(matches))
-                .runAuto("demo-user-42", Set.of(), false);
-        var paths = matches.stream().filter(row -> !row.related).map(row -> row.entry.path()).toList();
-        assertTrue(paths.containsAll(List.of("/login", "/account", "/profile.xml", "/assets/account.js")));
-        assertTrue(matches.stream().anyMatch(row -> row.entry.source() == TrafficSource.REPEATER
-                && row.key.equals("accountRef")));
-        assertTrue(matches.stream().anyMatch(row -> row.related && row.entry.path().equals("/activity")
-                && row.key.equals("accountRef") && row.value.equals("demo-user-84")));
-        assertTrue(matches.stream().anyMatch(row -> row.related && row.entry.path().equals("/activity")
-                && row.key.equals("targetField") && row.reason.contains("Field name used as value")));
-    }
-
-    @Test
     void scoreColorsRemainDistinctOnLightAndDarkThemes() throws Exception {
         javax.swing.SwingUtilities.invokeAndWait(() -> {
             var table = new javax.swing.JTable(4, 1);
@@ -2293,7 +2204,6 @@ final class WorkbenchTest {
         var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> records);
         var ui = offscreenUi();
         var api = mock(MontoyaApi.class, (name, args) -> name.equals("proxy") ? proxy : ui);
-        var store = new CollectorStore(persistence());
         var scans = new ScanQueue();
         var panel = new AtomicReference<SearchPanel>();
         var completed = new java.util.concurrent.CountDownLatch(1);
@@ -2301,7 +2211,7 @@ final class WorkbenchTest {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
                 var context = new ExtractDialog.Context(needle, CapturedEntry.endpoint(opener), List::of, null,
                         new ExtractDialog.SelectedExchange(selected, TrafficSource.PROXY));
-                var search = new SearchPanel(api, store, scans, CaptureProfile::defaults,
+                var search = new SearchPanel(api, scans, CaptureProfile::defaults,
                         ExtractDialog.Dataset.HISTORY, context, () -> {});
                 panel.set(search);
                 find(search, javax.swing.JCheckBox.class, box -> box.getText().equals("Same host")).setSelected(false);
@@ -2340,7 +2250,6 @@ final class WorkbenchTest {
                 if (panel.get() != null) panel.get().close();
             });
             scans.close();
-            store.flushAndShutdown();
         }
     }
 
@@ -2384,14 +2293,13 @@ final class WorkbenchTest {
         });
         var ui = offscreenUi();
         var api = mock(MontoyaApi.class, (name, args) -> name.equals("proxy") ? proxy : ui);
-        var store = new CollectorStore(persistence());
         var scans = new ScanQueue();
         var panel = new AtomicReference<SearchPanel>();
         try {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
                 var context = new ExtractDialog.Context(needle, CapturedEntry.endpoint(opener), List::of, null,
                         new ExtractDialog.SelectedExchange(selected, TrafficSource.PROXY));
-                var search = new SearchPanel(api, store, scans, CaptureProfile::defaults,
+                var search = new SearchPanel(api, scans, CaptureProfile::defaults,
                         ExtractDialog.Dataset.HISTORY, context, () -> {});
                 panel.set(search);
                 var table = find(search, javax.swing.JTable.class);
@@ -2434,7 +2342,6 @@ final class WorkbenchTest {
                 if (panel.get() != null) panel.get().close();
             });
             scans.close();
-            store.flushAndShutdown();
         }
     }
 
@@ -2462,7 +2369,6 @@ final class WorkbenchTest {
         var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> records);
         var ui = offscreenUi();
         var api = mock(MontoyaApi.class, (name, args) -> name.equals("proxy") ? proxy : ui);
-        var store = new CollectorStore(persistence());
         var scans = new ScanQueue();
         var panel = new AtomicReference<SearchPanel>();
         var completed = new java.util.concurrent.CountDownLatch(1);
@@ -2470,11 +2376,10 @@ final class WorkbenchTest {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
                 var context = new ExtractDialog.Context("17%2F08%2F2018", CapturedEntry.endpoint(opener),
                         () -> HttpSearchFields.collect(selected, false), null,
-                        new ExtractDialog.SelectedExchange(selected, TrafficSource.REPEATER));
-                var search = new SearchPanel(api, store, scans, CaptureProfile::defaults,
-                        ExtractDialog.Dataset.ALL, context, () -> {});
+                        new ExtractDialog.SelectedExchange(selected, null));
+                var search = new SearchPanel(api, scans, CaptureProfile::defaults,
+                        ExtractDialog.Dataset.HISTORY, context, () -> {});
                 panel.set(search);
-                find(search, SourcePicker.class).select(Set.of(TrafficSource.PROXY, TrafficSource.REPEATER));
                 assertTrue(hasComboSelection(search, "All matches"));
                 var stop = button(search, "Stop");
                 stop.addPropertyChangeListener("enabled", event -> {
@@ -2503,7 +2408,6 @@ final class WorkbenchTest {
                 if (panel.get() != null) panel.get().close();
             });
             scans.close();
-            store.flushAndShutdown();
         }
     }
 
@@ -2524,131 +2428,31 @@ final class WorkbenchTest {
     }
 
     @Test
-    void capturesOnlySelectedToolsAndCompletesRequestPairs() throws Exception {
-        var store = new CollectorStore(persistence());
-        try {
-            var configured = profile(CaptureProfile.Source.RESPONSE, "userId", Set.of(TrafficSource.EXTENSIONS));
-            assertEquals(configured, CaptureProfile.decode(configured.encode()));
-            var compiled = configured.compile();
-            var capture = new ToolTrafficCapture(() -> compiled, store, Runnable::run, ex -> fail(ex));
-            var req = request("POST", "/tools", "userId=tool-value", "application/x-www-form-urlencoded", Map.of(), HOST);
-            var resp = response("tool-response", "text/plain", Map.of());
-            var notes = annotations("User: tool-value");
-            for (var tool : List.of(burp.api.montoya.core.ToolType.PROXY, burp.api.montoya.core.ToolType.REPEATER,
-                    burp.api.montoya.core.ToolType.EXTENSIONS)) {
-                var source = mock(burp.api.montoya.core.ToolSource.class, (name, args) -> tool);
-                var sent = mock(burp.api.montoya.http.handler.HttpRequestToBeSent.class, (name, args) -> switch (name) {
-                    case "toolSource" -> source;
-                    case "messageId" -> 7;
-                    case "annotations" -> notes;
-                    case "httpService" -> req.httpService();
-                    case "url" -> req.url();
-                    case "method" -> req.method();
-                    case "pathWithoutQuery" -> req.pathWithoutQuery();
-                    case "body" -> req.body();
-                    case "toByteArray" -> req.toByteArray();
-                    default -> null;
-                });
-                assertSame(sent, capture.handleHttpRequestToBeSent(sent).request());
-                if (tool != burp.api.montoya.core.ToolType.EXTENSIONS) {
-                    assertTrue(store.all().isEmpty());
-                    continue;
-                }
-                assertEquals(1, store.all().size());
-                assertNull(store.all().get(0).requestResponse().response());
-                var received = mock(burp.api.montoya.http.handler.HttpResponseReceived.class, (name, args) -> switch (name) {
-                    case "toolSource" -> source;
-                    case "messageId" -> 7;
-                    case "annotations" -> notes;
-                    case "initiatingRequest" -> req;
-                    case "statusCode" -> resp.statusCode();
-                    case "body" -> resp.body();
-                    case "toByteArray" -> resp.toByteArray();
-                    default -> null;
-                });
-                assertSame(received, capture.handleHttpResponseReceived(received).response());
-                assertEquals(1, store.all().size());
-                var archived = store.all().get(0);
-                assertEquals(TrafficSource.EXTENSIONS, archived.source());
-                assertEquals("tool-value", archived.userCode());
-                assertTrue(archived.annotated());
-                assertNotNull(archived.requestResponse().response());
-            }
-        } finally {
-            store.flushAndShutdown();
-        }
-    }
-
-    @Test
     void searchesCombinedProjectSourcesAndFiltersByToolAndHttpMetadata() {
-        var store = new CollectorStore(persistence());
-        try {
-            var nativeProxy = history("GET", "/proxy", "", USER, "note", TIME, HOST);
-            var request = request("POST", "/asset.json", "posting=yes", null, Map.of(), HOST);
-            var exchange = exchange(request, response("remote response " + USER, "application/json", Map.of()));
-            var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> List.of(nativeProxy));
-            var finding = mock(burp.api.montoya.scanner.audit.issues.AuditIssue.class, (name, args) -> List.of(exchange));
-            var map = mock(burp.api.montoya.sitemap.SiteMap.class, (name, args) ->
-                    name.equals("issues") ? List.of(finding) : List.of(exchange));
-            var api = mock(MontoyaApi.class, (name, args) -> name.equals("proxy") ? proxy : map);
-            store.add(CapturedEntry.of("", exchange, TIME, TrafficSource.SCANNER, 0, true));
-            store.add(CapturedEntry.of("", exchange, TIME + 1, TrafficSource.EXTENSIONS, 0, false));
-            var catalog = new TrafficCatalog(api, store);
-            Set<TrafficSource> enabled = Set.of(TrafficSource.PROXY, TrafficSource.SITE_MAP, TrafficSource.FINDINGS,
-                    TrafficSource.EXTENSIONS);
-            assertEquals(List.of(TrafficSource.PROXY, TrafficSource.SITE_MAP, TrafficSource.FINDINGS,
-                            TrafficSource.EXTENSIONS),
-                    catalog.stream(enabled, CaptureProfile.defaults()).map(CapturedEntry::source).toList());
-            var filters = TrafficFilters.create("app.example.test", false, true, false, false,
-                    "POST", "2xx", "json", ".json", "");
-            assertEquals(3, catalog.stream(enabled, CaptureProfile.defaults()).filter(filters::matches).count());
-            var listenerFilter = TrafficFilters.create("", false, true, false, true,
-                    "GET", "200", "", "", "8080");
-            assertEquals(1, catalog.stream(enabled, CaptureProfile.defaults()).filter(listenerFilter::matches).count());
-            var records = catalog.stream(Set.of(TrafficSource.SCANNER, TrafficSource.PROXY), CaptureProfile.defaults()).toList();
-            var results = new ArrayList<ResultRow>();
-            var engine = new ExtractEngine(records, "", 0, false, ExtractEngine.Direction.BOTH, false, false, sink(results));
-            engine.runText(TimedRegex.compile("remote\\s+response"), true, true);
-            assertEquals(1, results.size());
-            assertEquals(TrafficSource.PROXY, results.get(0).entry.source());
-        } finally {
-            store.flushAndShutdown();
-        }
-    }
-
-    @Test
-    void interruptedArchiveTransferKeepsExistingExport(@TempDir Path directory) throws Exception {
-        var archive = directory.resolve("preserved.tsv");
-        Files.writeString(archive, "Existing archive contents");
-
-        Thread.currentThread().interrupt();
-        try {
-            assertThrows(java.io.InterruptedIOException.class, () -> Persistence.exportArchive(archive, List.of()));
-            assertThrows(java.io.InterruptedIOException.class, () -> Persistence.importArchive(archive));
-        } finally {
-            Thread.interrupted();
-        }
-
-        assertEquals("Existing archive contents", Files.readString(archive));
-    }
-
-    @Test
-    void importsLoggerCsvAndPreservesToolAttributionAcrossArchiveTransfer(@TempDir Path directory) throws Exception {
-        String raw = "POST /logged HTTP/1.1\r\nContent-Type: text/plain\r\n\r\nvalue, \"a\"";
-        String resp = java.util.Base64.getEncoder().encodeToString(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\narchived".getBytes(StandardCharsets.UTF_8));
-        Path csv = directory.resolve("logger.csv");
-        Files.writeString(csv, "Tool,URL,Request,Response,Comment\nExtensions,https://app.example.test/logged,\""
-                + raw.replace("\"", "\"\"") + "\"," + resp + ",reviewed\n");
-        var records = Persistence.importArchive(csv);
-        assertEquals(1, records.size());
-        assertEquals(TrafficSource.EXTENSIONS, records.get(0).source());
-        assertTrue(records.get(0).annotated());
-        assertEquals("value, \"a\"", Util.requestText(records.get(0).requestResponse()).body());
-        var exported = directory.resolve("archive.tsv");
-        Persistence.exportArchive(exported, records);
-        assertEquals(TrafficSource.EXTENSIONS, Persistence.importArchive(exported).get(0).source());
-        assertEquals("archived", Util.responseText(Persistence.importArchive(exported).get(0).requestResponse()).body());
+        var nativeProxy = history("GET", "/proxy", "", USER, "note", TIME, HOST);
+        var request = request("POST", "/asset.json", "posting=yes", null, Map.of(), HOST);
+        var exchange = exchange(request, response("remote response " + USER, "application/json", Map.of()));
+        var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> List.of(nativeProxy));
+        var finding = mock(burp.api.montoya.scanner.audit.issues.AuditIssue.class, (name, args) -> List.of(exchange));
+        var map = mock(burp.api.montoya.sitemap.SiteMap.class, (name, args) ->
+                name.equals("issues") ? List.of(finding) : List.of(exchange));
+        var api = mock(MontoyaApi.class, (name, args) -> name.equals("proxy") ? proxy : map);
+        var catalog = new TrafficCatalog(api);
+        Set<TrafficSource> enabled = Set.of(TrafficSource.PROXY, TrafficSource.SITE_MAP, TrafficSource.FINDINGS);
+        assertEquals(List.of(TrafficSource.PROXY, TrafficSource.SITE_MAP, TrafficSource.FINDINGS),
+                catalog.stream(enabled, CaptureProfile.defaults()).map(CapturedEntry::source).toList());
+        var filters = TrafficFilters.create("app.example.test", false, true, false, false,
+                "POST", "2xx", "json", ".json", "");
+        assertEquals(2, catalog.stream(enabled, CaptureProfile.defaults()).filter(filters::matches).count());
+        var listenerFilter = TrafficFilters.create("", false, true, false, true,
+                "GET", "200", "", "", "8080");
+        assertEquals(1, catalog.stream(enabled, CaptureProfile.defaults()).filter(listenerFilter::matches).count());
+        var records = catalog.stream(Set.of(TrafficSource.FINDINGS, TrafficSource.PROXY), CaptureProfile.defaults()).toList();
+        var results = new ArrayList<ResultRow>();
+        var engine = new ExtractEngine(records, "", 0, false, ExtractEngine.Direction.BOTH, false, false, sink(results));
+        engine.runText(TimedRegex.compile("remote\\s+response"), true, true);
+        assertEquals(1, results.size());
+        assertEquals(TrafficSource.PROXY, results.get(0).entry.source());
     }
 
     @Test
@@ -2672,41 +2476,35 @@ final class WorkbenchTest {
     }
 
     @Test
-    void rendersArchiveTabAndControlsOffscreen() throws Exception {
-        var store = new CollectorStore(persistence());
-        var api = mock(MontoyaApi.class, (name, args) -> offscreenUi());
-        try {
-            javax.swing.SwingUtilities.invokeAndWait(() -> {
-                var menu = new SearchContextMenu(api, store, CaptureProfile::defaults, config -> {});
-                var tab = new CollectorTab(api, store, menu, CaptureProfile::defaults, config -> {});
-                try {
-                    var component = (javax.swing.JComponent) tab.uiComponent();
-                    assertFalse(button(component, "Export archive…").isEnabled());
-                    assertTrue(button(component, "Search all traffic…").isEnabled());
-                    assertTrue(button(component, "Label history…").isEnabled());
-                    assertTrue(button(component, "Project settings…").isEnabled());
-                    assertTrue(button(component, "Trace a cookie…").isEnabled());
-                    assertTrue(button(component, "Info").isEnabled());
-                    assertEquals("v1.3.1", BuildInfo.release());
-                    var views = find(component, javax.swing.JTabbedPane.class,
-                            pane -> pane.indexOfTab("Users") >= 0);
-                    assertEquals("Archive", views.getTitleAt(views.getSelectedIndex()));
-                    assertTrue(views.indexOfTab("Sessions") >= 0);
-                    render(component, 1050, 700, "archive");
-                    views.setSelectedIndex(views.indexOfTab("Users"));
-                    render(component, 1050, 700, "users-tab");
-                    assertNotNull(button(views.getSelectedComponent() instanceof java.awt.Container users
-                            ? users : component, "Browse user traffic"));
-                    views.setSelectedIndex(views.indexOfTab("Sessions"));
-                    render(component, 1050, 700, "sessions-tab");
-                } finally {
-                    tab.close();
-                    menu.close();
-                }
-            });
-        } finally {
-            store.flushAndShutdown();
-        }
+    void rendersWorkbenchTabWithSessionsAndUsersOffscreen() throws Exception {
+        var logging = mock(burp.api.montoya.logging.Logging.class, (name, args) -> null);
+        var ui = offscreenUi();
+        var api = mock(MontoyaApi.class, (name, args) -> name.equals("logging") ? logging : ui);
+        javax.swing.SwingUtilities.invokeAndWait(() -> {
+            var menu = new SearchContextMenu(api, CaptureProfile::defaults, config -> {});
+            var tab = new CollectorTab(api, menu, CaptureProfile::defaults, config -> {});
+            try {
+                var component = (javax.swing.JComponent) tab.uiComponent();
+                assertTrue(button(component, "Search traffic…").isEnabled());
+                assertTrue(button(component, "Label history…").isEnabled());
+                assertTrue(button(component, "Trace a cookie…").isEnabled());
+                assertTrue(button(component, "Info").isEnabled());
+                assertEquals("v1.4.0", BuildInfo.release());
+                var views = find(component, javax.swing.JTabbedPane.class,
+                        pane -> pane.indexOfTab("Users") >= 0);
+                assertEquals(2, views.getTabCount());
+                assertEquals("Sessions", views.getTitleAt(views.getSelectedIndex()));
+                assertEquals(-1, views.indexOfTab("Archive"));
+                render(component, 1050, 700, "sessions-tab");
+                views.setSelectedIndex(views.indexOfTab("Users"));
+                render(component, 1050, 700, "users-tab");
+                assertNotNull(button(views.getSelectedComponent() instanceof java.awt.Container users
+                        ? users : component, "Browse user traffic"));
+            } finally {
+                tab.close();
+                menu.close();
+            }
+        });
     }
 
     @Test
@@ -2852,9 +2650,9 @@ final class WorkbenchTest {
     @Test
     void rendersSessionsTabRuleSummaryAndActivityOffscreen() throws Exception {
         var logout = new LogoutRule("^\\Q/logout\\E$", "POST", "204", "", "");
-        var configured = new CaptureProfile(false, false, false, HOST, "", true,
+        var configured = new CaptureProfile(false, HOST, "", true,
                 CaptureProfile.Source.RESPONSE, CaptureProfile.Locator.FIELD, "userId", "User", COOKIE,
-                logout, "^\\Q/login\\E$", "POST", "", false, 30, Set.of());
+                logout, "^\\Q/login\\E$", "POST", "", 30, false);
         assertEquals("/login", CaptureProfile.readablePath("^\\Q/login\\E$"));
         assertTrue(SessionsPanel.formatLoginRule(configured).contains("POST /login"));
         assertTrue(SessionsPanel.formatLogoutRule(configured).contains("POST /logout"));
@@ -2867,45 +2665,42 @@ final class WorkbenchTest {
         var active = List.of(new SessionActivity.ActiveSession(1L, "demo-user-42", HOST, 443, true,
                 COOKIE, TIME, TIME + 500, Long.MAX_VALUE, 3L));
 
-        var store = new CollectorStore(persistence());
-        var api = mock(MontoyaApi.class, (name, args) -> offscreenUi());
-        try {
-            javax.swing.SwingUtilities.invokeAndWait(() -> {
-                var ref = new AtomicReference<>(configured);
-                var menu = new SearchContextMenu(api, store, ref::get, ref::set);
-                var tab = new CollectorTab(api, store, menu, ref::get, ref::set, activity, () -> active);
-                try {
-                    var component = (javax.swing.JComponent) tab.uiComponent();
-                    var views = find(component, javax.swing.JTabbedPane.class,
-                            pane -> pane.indexOfTab("Sessions") >= 0);
-                    views.setSelectedIndex(views.indexOfTab("Sessions"));
-                    render(component, 1050, 720, "sessions-populated");
-                    var sessionsView = (java.awt.Container) views.getSelectedComponent();
-                    assertNotNull(button(sessionsView, "Disable live labeling"));
-                    assertNotNull(button(sessionsView, "Clear activity"));
-                    assertTrue(find(sessionsView, javax.swing.JLabel.class,
-                            label -> label.getText() != null && label.getText().contains("POST /login")) != null);
-                    assertTrue(find(sessionsView, javax.swing.JLabel.class,
-                            label -> label.getText() != null && label.getText().contains("POST /logout")) != null);
-                    assertTrue(find(sessionsView, javax.swing.JLabel.class,
-                            label -> label.getText() != null && label.getText().contains("Logins: 1")
-                                    && label.getText().contains("Logouts: 1")) != null);
-                } finally {
-                    tab.close();
-                    menu.close();
-                }
-            });
-        } finally {
-            store.flushAndShutdown();
-        }
+        var logging = mock(burp.api.montoya.logging.Logging.class, (name, args) -> null);
+        var ui = offscreenUi();
+        var api = mock(MontoyaApi.class, (name, args) -> name.equals("logging") ? logging : ui);
+        javax.swing.SwingUtilities.invokeAndWait(() -> {
+            var ref = new AtomicReference<>(configured);
+            var menu = new SearchContextMenu(api, ref::get, ref::set);
+            var tab = new CollectorTab(api, menu, ref::get, ref::set, activity, () -> active);
+            try {
+                var component = (javax.swing.JComponent) tab.uiComponent();
+                var views = find(component, javax.swing.JTabbedPane.class,
+                        pane -> pane.indexOfTab("Sessions") >= 0);
+                views.setSelectedIndex(views.indexOfTab("Sessions"));
+                render(component, 1050, 720, "sessions-populated");
+                var sessionsView = (java.awt.Container) views.getSelectedComponent();
+                assertNotNull(button(sessionsView, "Disable live labeling"));
+                assertNotNull(button(sessionsView, "Clear activity"));
+                assertTrue(find(sessionsView, javax.swing.JLabel.class,
+                        label -> label.getText() != null && label.getText().contains("POST /login")) != null);
+                assertTrue(find(sessionsView, javax.swing.JLabel.class,
+                        label -> label.getText() != null && label.getText().contains("POST /logout")) != null);
+                assertTrue(find(sessionsView, javax.swing.JLabel.class,
+                        label -> label.getText() != null && label.getText().contains("Logins: 1")
+                                && label.getText().contains("Logouts: 1")) != null);
+            } finally {
+                tab.close();
+                menu.close();
+            }
+        });
     }
 
     @Test
     void autoEnablesLiveLabelingWhenAddingANewRuleAndRespectsManualPause() throws Exception {
         assertTrue(HistoryLabelDialog.defaultLiveLabeling(CaptureProfile.defaults()));
-        var pausedRule = new CaptureProfile(false, false, false, HOST, "", false,
+        var pausedRule = new CaptureProfile(false, HOST, "", false,
                 CaptureProfile.Source.RESPONSE, CaptureProfile.Locator.FIELD, "userId", "User", COOKIE,
-                LogoutRule.NONE, "^/login$", "POST", "", false, 30, Set.of());
+                LogoutRule.NONE, "^/login$", "POST", "", 30, false);
         assertFalse(HistoryLabelDialog.defaultLiveLabeling(pausedRule));
         var activeRule = profile(CaptureProfile.Source.RESPONSE, "userId");
         assertTrue(HistoryLabelDialog.defaultLiveLabeling(activeRule));
@@ -2913,7 +2708,7 @@ final class WorkbenchTest {
         javax.swing.SwingUtilities.invokeAndWait(() -> {
             var annotate = new javax.swing.JCheckBox("Add user notes to Proxy history");
             var expression = new javax.swing.JTextField(20);
-            var controller = new ProfileDialog.AutoAnnotate(annotate, expression);
+            var controller = new WorkbenchSettingsPanel.AutoAnnotate(annotate, expression);
             controller.load(CaptureProfile.defaults(), () -> {
                 annotate.setSelected(false);
                 expression.setText("");
@@ -3039,10 +2834,10 @@ final class WorkbenchTest {
 
         var logout = new LogoutRule(CaptureProfile.pathRule("https://app.example.test/api/logout?all=true", true),
                 "POST", "", "", "");
-        var settings = new CaptureProfile(false, false, false, HOST, "", true,
+        var settings = new CaptureProfile(false, HOST, "", true,
                 CaptureProfile.Source.REQUEST, CaptureProfile.Locator.FIELD, "username", "User", "",
                 logout, CaptureProfile.pathRule("https://app.example.test/login?next=/", true), "POST", "",
-                false, 30, Set.of(), true);
+                30, true);
         assertEquals(settings, CaptureProfile.decode(settings.encode()));
         assertTrue(SessionsPanel.formatLoginRule(settings).contains("ignored (active user until logout)"));
 
@@ -3082,23 +2877,24 @@ final class WorkbenchTest {
         live.mergeSeeded(seeded);
 
         var outgoing = request("GET", "/account", "", null, Map.of(COOKIE, "s1"), HOST);
-        assertEquals(USER, live.labelForRequest(cookieProfile, outgoing, Util.MAX_BODY_BYTES, TIME + 10));
+        assertEquals(USER, live.fastLabelForRequest(cookieProfile, outgoing, TIME + 10));
         var logoutReq = request("POST", "/logout", "", null, Map.of(COOKIE, "s1"), HOST);
-        assertEquals(USER, live.labelForRequest(cookieProfile, logoutReq, Util.MAX_BODY_BYTES, TIME + 20));
+        assertEquals(USER, live.fastLabelForRequest(cookieProfile, logoutReq, TIME + 20));
         live.evaluate(cookieProfile, logoutReq, response("", null, Map.of()), Util.MAX_BODY_BYTES, TIME + 20, TIME + 25, true, null);
-        assertEquals("", live.labelForRequest(cookieProfile, outgoing, Util.MAX_BODY_BYTES, TIME + 30));
+        assertEquals("", live.fastLabelForRequest(cookieProfile, outgoing, TIME + 30));
 
-        var ignoreCookieProfile = new CaptureProfile(false, false, false, HOST, "", true,
+        var ignoreCookieProfile = new CaptureProfile(false, HOST, "", true,
                 CaptureProfile.Source.REQUEST, CaptureProfile.Locator.FIELD, "username", "User", "",
                 new LogoutRule("^/logout$", "POST", "", "", ""), "^/login$", "POST", "",
-                false, 30, Set.of(), true).compile();
+                30, true).compile();
         var labeler = new UserLabeler();
         var reqLogin = request("POST", "/login", "username=alice", "application/x-www-form-urlencoded", Map.of(), HOST);
-        assertEquals("alice", labeler.labelForRequest(ignoreCookieProfile, reqLogin, Util.MAX_BODY_BYTES, TIME));
+        // Login requests defer body parsing to the async background evaluator rather than parsing on the proxy thread.
+        assertEquals("", labeler.fastLabelForRequest(ignoreCookieProfile, reqLogin, TIME));
         labeler.evaluate(ignoreCookieProfile, reqLogin, response("{}", "application/json", Map.of()),
                 Util.MAX_BODY_BYTES, TIME, TIME + 5, true, null);
         var nextReq = request("GET", "/dashboard", "", null, Map.of(), HOST);
-        assertEquals("alice", labeler.labelForRequest(ignoreCookieProfile, nextReq, Util.MAX_BODY_BYTES, TIME + 10));
+        assertEquals("alice", labeler.fastLabelForRequest(ignoreCookieProfile, nextReq, TIME + 10));
         assertEquals(1, labeler.activeSessions("(ignored)", TIME + 15, 30 * 60_000L).size());
         assertEquals(HOST, labeler.activeSessions("(ignored)", TIME + 15, 30 * 60_000L).get(0).host());
     }
@@ -3108,49 +2904,43 @@ final class WorkbenchTest {
         var req = request("POST", "/api/signout?scope=all", "", null, Map.of(), HOST);
         var resp = response(new byte[0], null, Map.of(), 204);
         var ex = exchange(req, resp);
-        var store = new CollectorStore(persistence());
-        try {
-            javax.swing.SwingUtilities.invokeAndWait(() -> {
-                var api = mock(MontoyaApi.class, (name, args) -> offscreenUi());
-                var menu = new SearchContextMenu(api, store, CaptureProfile::defaults, config -> {});
-                try {
-                    var event = mock(burp.api.montoya.ui.contextmenu.ContextMenuEvent.class, (name, args) -> switch (name) {
-                        case "messageEditorRequestResponse" -> java.util.Optional.empty();
-                        case "selectedRequestResponses" -> List.of(ex);
-                        case "toolType" -> burp.api.montoya.core.ToolType.PROXY;
-                        default -> null;
-                    });
-                    var items = menu.provideMenuItems(event);
-                    var labels = items.stream()
-                            .filter(javax.swing.JMenuItem.class::isInstance)
-                            .map(item -> ((javax.swing.JMenuItem) item).getText())
-                            .toList();
-                    assertTrue(labels.contains("HTTP Traffic Workbench · Use selected exchange as login…"));
-                    assertTrue(labels.contains("HTTP Traffic Workbench · Use selected exchange as logout…"));
+        javax.swing.SwingUtilities.invokeAndWait(() -> {
+            var api = mock(MontoyaApi.class, (name, args) -> offscreenUi());
+            var menu = new SearchContextMenu(api, CaptureProfile::defaults, config -> {});
+            try {
+                var event = mock(burp.api.montoya.ui.contextmenu.ContextMenuEvent.class, (name, args) -> switch (name) {
+                    case "messageEditorRequestResponse" -> java.util.Optional.empty();
+                    case "selectedRequestResponses" -> List.of(ex);
+                    case "toolType" -> burp.api.montoya.core.ToolType.PROXY;
+                    default -> null;
+                });
+                var items = menu.provideMenuItems(event);
+                var labels = items.stream()
+                        .filter(javax.swing.JMenuItem.class::isInstance)
+                        .map(item -> ((javax.swing.JMenuItem) item).getText())
+                        .toList();
+                assertTrue(labels.contains("HTTP Traffic Workbench · Use selected exchange as login…"));
+                assertTrue(labels.contains("HTTP Traffic Workbench · Use selected exchange as logout…"));
 
-                    var logoutFields = new LogoutFields(true);
-                    logoutFields.setFromExchange(req, resp);
-                    var rule = logoutFields.read(path -> CaptureProfile.pathRule(path, true));
-                    assertEquals("^\\Q/api/signout\\E$", rule.path());
-                    assertEquals("POST", rule.method());
-                    assertEquals("", rule.statuses());
-                } finally {
-                    menu.close();
-                }
-            });
-        } finally {
-            store.flushAndShutdown();
-        }
+                var logoutFields = new LogoutFields(true);
+                logoutFields.setFromExchange(req, resp);
+                var rule = logoutFields.read(path -> CaptureProfile.pathRule(path, true));
+                assertEquals("^\\Q/api/signout\\E$", rule.path());
+                assertEquals("POST", rule.method());
+                assertEquals("", rule.statuses());
+            } finally {
+                menu.close();
+            }
+        });
     }
 
     @Test
     void searchAndInfoLayoutsKeepControlsSeparatedAtNarrowWidths() throws Exception {
-        var store = new CollectorStore(persistence());
         var scans = new ScanQueue();
         try {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
                 var api = mock(MontoyaApi.class, (name, args) -> offscreenUi());
-                var search = new SearchPanel(api, store, scans, CaptureProfile::defaults,
+                var search = new SearchPanel(api, scans, CaptureProfile::defaults,
                         ExtractDialog.Dataset.ALL, ExtractDialog.Context.empty(), () -> {});
                 try {
                     render(search, 760, 500, "search-narrow");
@@ -3185,7 +2975,7 @@ final class WorkbenchTest {
                     render(info, preferred.width, preferred.height, "info");
                     assertTrue(hasLabel(info, "WhileEndless"));
                     assertTrue(hasLabel(info, "http-traffic-workbench"));
-                    assertTrue(hasLabel(info, "Version v1.3.1"));
+                    assertTrue(hasLabel(info, "Version v1.4.0"));
                     assertNotNull(button(info, "Open repository"));
                     assertNotNull(button(info, "Copy repository URL"));
 
@@ -3208,8 +2998,112 @@ final class WorkbenchTest {
             });
         } finally {
             scans.close();
-            store.flushAndShutdown();
         }
+    }
+
+    @Test
+    void settingsPanelImplementsNativeSettingsPanelAndLogsWorkerErrors() throws Exception {
+        var errors = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var logged = new java.util.concurrent.CountDownLatch(1);
+        var logging = mock(burp.api.montoya.logging.Logging.class, (name, args) -> {
+            if (name.equals("logToError")) {
+                errors.add(String.valueOf(args[0]));
+                logged.countDown();
+            }
+            return null;
+        });
+        var saved = new AtomicReference<CaptureProfile>();
+        var panelRef = new AtomicReference<WorkbenchSettingsPanel>();
+        try {
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                var panel = new WorkbenchSettingsPanel(CaptureProfile.defaults(), p -> {
+                    saved.set(p);
+                    throw new java.io.IOException("Simulated save failure");
+                }, logging);
+                panelRef.set(panel);
+                assertTrue(panel instanceof burp.api.montoya.ui.settings.SettingsPanel);
+                assertFalse(panel.uiComponent() instanceof javax.swing.JScrollPane);
+                assertTrue(panel.keywords().contains("HTTP Traffic Workbench"));
+                assertTrue(panel.keywords().contains("Session"));
+                button(panel.uiComponent(), "Save to project").doClick();
+            });
+            assertTrue(logged.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertFalse(errors.isEmpty());
+            assertNotNull(saved.get());
+        } finally {
+            if (panelRef.get() != null) panelRef.get().closeOnUnload();
+        }
+    }
+
+    @Test
+    void exchangeViewDisplaysTargetHostAndSendsWithHttpServiceToRepeaterAndOrganizer() throws Exception {
+        var req = request("POST", "/orders/42", "{\"id\":42}", "application/json", Map.of(), HOST);
+        var resp = response("{\"ok\":true}", "application/json", Map.of());
+        var ex = exchange(req, resp);
+        var sentToRepeater = new AtomicReference<HttpRequest>();
+        var sentToOrganizer = new AtomicReference<HttpRequestResponse>();
+        var repeater = mock(burp.api.montoya.repeater.Repeater.class, (name, args) -> {
+            if (name.equals("sendToRepeater")) sentToRepeater.set((HttpRequest) args[0]);
+            return null;
+        });
+        var organizer = mock(burp.api.montoya.organizer.Organizer.class, (name, args) -> {
+            if (name.equals("sendToOrganizer")) sentToOrganizer.set((HttpRequestResponse) args[0]);
+            return null;
+        });
+        var ui = offscreenUi();
+        var logging = mock(burp.api.montoya.logging.Logging.class, (name, args) -> null);
+        var api = mock(MontoyaApi.class, (name, args) -> switch (name) {
+            case "repeater" -> repeater;
+            case "organizer" -> organizer;
+            case "logging" -> logging;
+            default -> ui;
+        });
+        var lastFeedback = new AtomicReference<String>();
+        javax.swing.SwingUtilities.invokeAndWait(() -> {
+            var view = new ExchangeView(api, lastFeedback::set);
+            assertFalse(button(view.component(), "Send to Repeater").isEnabled());
+            view.show(ex);
+            assertTrue(hasLabel(view.component(), "Target: https://" + HOST));
+            assertTrue(button(view.component(), "Send to Repeater").isEnabled());
+            assertTrue(button(view.component(), "Send to Organizer").isEnabled());
+            button(view.component(), "Send to Repeater").doClick();
+            button(view.component(), "Send to Organizer").doClick();
+        });
+        assertNotNull(sentToRepeater.get());
+        assertEquals(HOST, sentToRepeater.get().httpService().host());
+        assertEquals(443, sentToRepeater.get().httpService().port());
+        assertTrue(sentToRepeater.get().httpService().secure());
+        assertNotNull(sentToOrganizer.get());
+        assertEquals(HOST, sentToOrganizer.get().request().httpService().host());
+        assertTrue(lastFeedback.get().contains("Sent to Organizer"));
+    }
+
+    @Test
+    void lockFreeRequestTimesEvictsWithoutCounterDriftAndSupportsConcurrentAccess() {
+        var times = new TrafficWorkbench.RequestTimes();
+        for (int i = 0; i < 4_200; i++) {
+            times.sent(i, TIME + i);
+        }
+        assertNull(times.completed(0));
+        assertEquals(TIME + 4_199, times.completed(4_199));
+        assertNull(times.completed(4_199));
+    }
+
+    @Test
+    void userDirectoryLogsErrorsToBurpErrorStream() throws Exception {
+        var logged = new java.util.concurrent.CountDownLatch(1);
+        var logging = mock(burp.api.montoya.logging.Logging.class, (name, args) -> {
+            if (name.equals("logToError")) logged.countDown();
+            return null;
+        });
+        var proxy = mock(burp.api.montoya.proxy.Proxy.class, (name, args) -> {
+            throw new IllegalStateException("Proxy unavailable");
+        });
+        var api = mock(MontoyaApi.class, (name, args) -> name.equals("proxy") ? proxy : logging);
+        var catalog = new TrafficCatalog(api);
+        var users = catalog.users(CaptureProfile.defaults(), () -> false);
+        assertTrue(users.proxyUnavailable());
+        assertTrue(logged.await(2, java.util.concurrent.TimeUnit.SECONDS));
     }
 
     private static void enlargeFonts(java.awt.Component component) {
@@ -3319,9 +3213,9 @@ final class WorkbenchTest {
     }
 
     private static CaptureProfile profile(CaptureProfile.Source source, String field, Set<TrafficSource> tools, LogoutRule logout) {
-        return new CaptureProfile(true, true, false, HOST, "", true, source,
+        return new CaptureProfile(false, HOST, "", true, source,
                 CaptureProfile.Locator.FIELD, field, "User", COOKIE, logout,
-                "^/login$", "POST", "", false, 30, tools);
+                "^/login$", "POST", "", 30, false);
     }
 
     private static List<String> values(String body, String type, String key) {

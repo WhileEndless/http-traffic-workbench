@@ -28,11 +28,8 @@ final class SourcePicker extends JButton {
         panel.add(controls);
         panel.add(Box.createVerticalStrut(4));
 
-        if (allowed.stream().anyMatch(source -> !source.toolTraffic())) {
-            addGroup(panel, "Burp project and extension data", allowed, false);
-        }
-        if (allowed.stream().anyMatch(TrafficSource::toolTraffic)) {
-            addGroup(panel, "Captured or imported tool traffic", allowed, true);
+        if (!allowed.isEmpty()) {
+            addGroup(panel, "Burp Suite sources", allowed);
         }
         popup.add(panel);
         setComponentPopupMenu(popup);
@@ -40,18 +37,14 @@ final class SourcePicker extends JButton {
         select(selected);
     }
 
-    private void addGroup(JPanel panel, String title, Set<TrafficSource> allowed, boolean tools) {
-        int columns = allowed.size() > 5 ? 2 : 1;
-        var group = new JPanel(new GridLayout(0, columns, 12, 3));
+    private void addGroup(JPanel panel, String title, Set<TrafficSource> allowed) {
+        var group = new JPanel(new GridLayout(0, 1, 12, 3));
         group.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createTitledBorder(title),
                 BorderFactory.createEmptyBorder(3, 7, 5, 7)));
         group.setAlignmentX(LEFT_ALIGNMENT);
         for (TrafficSource source : TrafficSource.values()) {
-            if (!allowed.contains(source) || source.toolTraffic() != tools) continue;
+            if (!allowed.contains(source)) continue;
             var choice = new JCheckBox(source.label);
-            if (source == TrafficSource.ARCHIVE) {
-                choice.setToolTipText("Proxy samples and imports held by HTTP Traffic Workbench.");
-            }
             choice.addActionListener(event -> refresh());
             choices.put(source, choice);
             group.add(choice);

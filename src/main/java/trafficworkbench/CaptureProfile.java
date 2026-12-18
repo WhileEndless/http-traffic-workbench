@@ -1,7 +1,7 @@
 package trafficworkbench;
 
-import burp.api.montoya.http.message.requests.HttpRequest;
 import burp.api.montoya.http.message.HttpMessage;
+import burp.api.montoya.http.message.requests.HttpRequest;
 
 import java.io.IOException;
 import java.io.StringReader;
@@ -11,26 +11,18 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
-import java.util.stream.Collectors;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
-record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, String hosts,
-                      String path, boolean annotate, Source source, Locator locator,
+record CaptureProfile(boolean inScope, String hosts, String path, boolean annotate, Source source, Locator locator,
                       String expression, String notePrefix, String sessionCookie, LogoutRule logout,
-                      String identityPath, String identityMethod, String identityRequestBody, boolean successfulOnly, int sessionMinutes,
-                      Set<TrafficSource> captureTools, boolean ignoreSessionCookie) {
-    CaptureProfile {
-        captureTools = Set.copyOf(captureTools);
-    }
-
-    CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, String hosts,
-                   String path, boolean annotate, Source source, Locator locator,
+                      String identityPath, String identityMethod, String identityRequestBody,
+                      int sessionMinutes, boolean ignoreSessionCookie) {
+    CaptureProfile(boolean inScope, String hosts, String path, boolean annotate, Source source, Locator locator,
                    String expression, String notePrefix, String sessionCookie, LogoutRule logout,
-                   String identityPath, String identityMethod, String identityRequestBody, boolean successfulOnly, int sessionMinutes,
-                   Set<TrafficSource> captureTools) {
-        this(collect, persistArchive, inScope, hosts, path, annotate, source, locator, expression, notePrefix,
-                sessionCookie, logout, identityPath, identityMethod, identityRequestBody, successfulOnly, sessionMinutes,
-                captureTools, false);
+                   String identityPath, String identityMethod, String identityRequestBody, int sessionMinutes) {
+        this(inScope, hosts, path, annotate, source, locator, expression, notePrefix,
+                sessionCookie, logout, identityPath, identityMethod, identityRequestBody, sessionMinutes, false);
     }
 
     enum Source {
@@ -51,8 +43,8 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
     }
 
     static CaptureProfile defaults() {
-        return new CaptureProfile(false, false, true, "", "", false,
-                Source.RESPONSE_FIRST, Locator.FIELD, "", "User", "", LogoutRule.NONE, "", "", "", false, 30, Set.of());
+        return new CaptureProfile(true, "", "", false,
+                Source.RESPONSE_FIRST, Locator.FIELD, "", "User", "", LogoutRule.NONE, "", "", "", 30, false);
     }
 
     boolean hasLabelRule() {
@@ -120,8 +112,8 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
         if (hostSet.stream().anyMatch(host -> !host.matches("[a-z0-9_.:-]+"))) {
             throw new IllegalArgumentException("Enter comma-separated hostnames or IP addresses.");
         }
-        if ((collect || annotate || !captureTools.isEmpty()) && !inScope && hostSet.isEmpty()) {
-            throw new IllegalArgumentException("Use Burp scope or enter a host to capture or label traffic.");
+        if (annotate && !inScope && hostSet.isEmpty()) {
+            throw new IllegalArgumentException("Use Burp scope or enter a host to label traffic.");
         }
         if (annotate && expression.isBlank()) {
             throw new IllegalArgumentException("Enter a user identifier field, header, or regex to add notes.");
@@ -149,9 +141,6 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
         if (sessionMinutes < 0 || sessionMinutes > 1440) {
             throw new IllegalArgumentException("Enter a session timeout from 0 to 1,440 minutes.");
         }
-        if (captureTools.stream().anyMatch(source -> !source.toolTraffic())) {
-            throw new IllegalArgumentException("Select a Burp tool for live capture.");
-        }
         if (!identityMethod.isEmpty() && !identityMethod.matches("[A-Z][A-Z0-9_-]{0,19}")) {
             throw new IllegalArgumentException("Enter an uppercase HTTP method such as POST.");
         }
@@ -170,11 +159,7 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
 
     String encode() throws IOException {
         Properties data = new Properties();
-        data.setProperty("version", "2");
-        data.setProperty("captureTools", captureTools.stream().map(Enum::name).sorted()
-                .collect(Collectors.joining(",")));
-        data.setProperty("collect", Boolean.toString(collect));
-        data.setProperty("persistArchive", Boolean.toString(persistArchive));
+        data.setProperty("version", "3");
         data.setProperty("inScope", Boolean.toString(inScope));
         data.setProperty("hosts", hosts);
         data.setProperty("path", path);
@@ -194,7 +179,6 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
         data.setProperty("identityMethod", identityMethod);
         data.setProperty("identityRequestBody", identityRequestBody);
         data.setProperty("sessionMinutes", Integer.toString(sessionMinutes));
-        data.setProperty("successfulOnly", Boolean.toString(successfulOnly));
         var output = new StringWriter();
         data.store(output, "HTTP Traffic Workbench project profile");
         return output.toString();
@@ -208,30 +192,29 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
         try {
             data.load(new StringReader(text));
             String version = data.getProperty("version");
-            boolean legacy = "1".equals(version);
-            if (!legacy && !"2".equals(version)) {
+            boolean legacyV1 = "1".equals(version);
+            if (!legacyV1 && !"2".equals(version) && !"3".equals(version)) {
                 throw new IllegalArgumentException("This profile format or version is unsupported.");
             }
             String endPath = property(data, "endPath");
             String cookie = property(data, "sessionCookie");
-            boolean ignoreCookie = !legacy && data.containsKey("ignoreSessionCookie") && bool(data, "ignoreSessionCookie");
+            boolean ignoreCookie = !legacyV1 && data.containsKey("ignoreSessionCookie") && bool(data, "ignoreSessionCookie");
             LogoutRule logout;
-            if (legacy) {
+            if (legacyV1) {
                 logout = endPath.isEmpty() || cookie.isBlank() ? LogoutRule.NONE : new LogoutRule(endPath, "", "any", "", "");
             } else {
                 logout = new LogoutRule(endPath, property(data, "endMethod"), property(data, "endStatuses"),
                         property(data, "endRequestBody"), property(data, "endResponseBody"));
             }
-            var profile = new CaptureProfile(bool(data, "collect"), bool(data, "persistArchive"),
+            // Obsolete archive keys (collect, persistArchive, successfulOnly, captureTools) from v1/v2 are ignored.
+            var profile = new CaptureProfile(
                     bool(data, "inScope"), property(data, "hosts"), property(data, "path"),
                     bool(data, "annotate"), Source.valueOf(property(data, "source")),
                     Locator.valueOf(property(data, "locator")), property(data, "expression"),
                     property(data, "notePrefix"), cookie, logout,
                     property(data, "identityPath"), property(data, "identityMethod"),
-                    legacy ? "" : property(data, "identityRequestBody"), bool(data, "successfulOnly"),
+                    legacyV1 ? "" : property(data, "identityRequestBody"),
                     Integer.parseInt(property(data, "sessionMinutes")),
-                    Arrays.stream(data.getProperty("captureTools", "").split(",")).filter(value -> !value.isBlank())
-                            .map(TrafficSource::valueOf).collect(Collectors.toSet()),
                     ignoreCookie);
             profile.compile();
             return profile;
@@ -276,9 +259,13 @@ record CaptureProfile(boolean collect, boolean persistArchive, boolean inScope, 
             return identityPath != null || !settings.identityMethod.isEmpty() || identityRequestBody != null;
         }
 
-        boolean canIdentify(HttpRequest request, int limit) {
+        boolean matchesStartHeader(HttpRequest request) {
             return (settings.identityMethod.isEmpty() || settings.identityMethod.equals(request.method()))
-                    && (identityPath == null || TimedRegex.finds(identityPath, request.pathWithoutQuery()))
+                    && (identityPath == null || TimedRegex.finds(identityPath, request.pathWithoutQuery()));
+        }
+
+        boolean canIdentify(HttpRequest request, int limit) {
+            return matchesStartHeader(request)
                     && (identityRequestBody == null
                         || TimedRegex.finds(identityRequestBody, Util.text(request, null, limit).body()));
         }

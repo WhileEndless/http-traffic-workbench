@@ -25,7 +25,7 @@ final class HistoryLabelDialog extends JDialog {
     private final MontoyaApi api;
     private final ScanQueue scans;
     private final java.util.function.Supplier<CaptureProfile> profile;
-    private final ProfileDialog.SaveProfile saveProfile;
+    private final WorkbenchSettingsPanel.SaveProfile saveProfile;
     private final SessionAnchor anchor;
     private final ExchangeView anchorView;
     private final JTabbedPane details = new JTabbedPane();
@@ -66,7 +66,7 @@ final class HistoryLabelDialog extends JDialog {
     private HistoryLabeler.Plan plan;
     private boolean editable = true;
 
-    HistoryLabelDialog(MontoyaApi api, ScanQueue scans, java.util.function.Supplier<CaptureProfile> profile, ProfileDialog.SaveProfile saveProfile,
+    HistoryLabelDialog(MontoyaApi api, ScanQueue scans, java.util.function.Supplier<CaptureProfile> profile, WorkbenchSettingsPanel.SaveProfile saveProfile,
                        SessionAnchor anchor) {
         super(api.userInterface().swingUtils().suiteFrame(), "HTTP Traffic Workbench · Label history", false);
         this.api = api;
@@ -135,10 +135,10 @@ final class HistoryLabelDialog extends JDialog {
         fields.add(target);
         fields.add(login);
         if (!profile.get().identityRequestBody().isBlank()) {
-            fields.add(new JLabel("A login body condition is set in Project settings."));
+            fields.add(new JLabel("A login body condition is set in Burp Settings → Extensions."));
         }
         if (!isLoginAnchor() && profile.get().locator() != CaptureProfile.Locator.FIELD && !profile.get().expression().isBlank()) {
-            fields.add(new JLabel("Project settings uses " + profile.get().locator() + " extraction (" + profile.get().expression() + ")."));
+            fields.add(new JLabel("Burp Settings → Extensions uses " + profile.get().locator() + " extraction (" + profile.get().expression() + ")."));
         }
         fields.add(Dialogs.alignedField("User identifier source", source, "User identifier source"));
         fields.add(Dialogs.alignedField("User identifier field", field, "User identifier source"));
@@ -405,11 +405,11 @@ final class HistoryLabelDialog extends JDialog {
             throw new IllegalArgumentException("Enter a host or use Burp scope.");
         }
         var base = profile.get();
-        var rule = new CaptureProfile(base.collect(), base.persistArchive(), scope.isSelected(), host.getText().strip(),
+        var rule = new CaptureProfile(scope.isSelected(), host.getText().strip(),
                 base.path(), live.isSelected(), (CaptureProfile.Source) source.getSelectedItem(),
                 CaptureProfile.Locator.FIELD, userField, base.notePrefix(), cookieName, logout.read(HistoryLabelDialog::pathRule),
                 pathRule(login), method.getText().strip().toUpperCase(Locale.ROOT), base.identityRequestBody(),
-                base.successfulOnly(), base.sessionMinutes(), base.captureTools(), ignore);
+                base.sessionMinutes(), ignore);
         rule.compile();
         return rule;
     }
@@ -536,13 +536,27 @@ final class HistoryLabelDialog extends JDialog {
         cancel.setEnabled(stoppable);
         progress.setIndeterminate(true);
         status.setText(message);
+        var logged = new java.util.concurrent.atomic.AtomicBoolean();
         var worker = new SwingWorker<T, Void>() {
-            @Override protected T doInBackground() throws Exception { return job.run(this::setProgress); }
+            @Override protected T doInBackground() throws Exception {
+                try {
+                    return job.run(this::setProgress);
+                } catch (IllegalArgumentException validation) {
+                    throw validation;
+                } catch (Exception ex) {
+                    if (!isCancelled() && logged.compareAndSet(false, true)) {
+                        api.logging().logToError("Session scan failed.", ex);
+                    }
+                    throw ex;
+                }
+            }
             @Override protected void done() {
                 if (task != this) return;
                 task = null;
                 try {
                     finish.accept(get());
+                } catch (java.util.concurrent.CancellationException ignored) {
+                    status.setText("Operation stopped.");
                 } catch (InterruptedException ex) {
                     Thread.currentThread().interrupt();
                     status.setText("Operation stopped.");
@@ -551,7 +565,9 @@ final class HistoryLabelDialog extends JDialog {
                         status.setText(validation.getMessage());
                     } else {
                         status.setText("The operation failed. See the extension error log.");
-                        api.logging().logToError("Session scan failed.", ex.getCause());
+                        if (logged.compareAndSet(false, true)) {
+                            api.logging().logToError("Session scan failed.", ex.getCause());
+                        }
                     }
                 } finally {
                     setEditable(true);

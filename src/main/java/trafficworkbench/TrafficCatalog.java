@@ -8,28 +8,26 @@ import burp.api.montoya.organizer.Organizer;
 
 import java.lang.reflect.Method;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
-import java.util.Iterator;
-import java.util.Spliterators;
+import java.util.Set;
 import java.util.Spliterator;
+import java.util.Spliterators;
+import java.util.TreeMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.stream.StreamSupport;
-import java.util.Set;
-import java.util.TreeMap;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 final class TrafficCatalog {
     private static final Method ORGANIZER_ITEMS = organizerMethod();
 
     private final MontoyaApi api;
-    private final CollectorStore store;
 
-    TrafficCatalog(MontoyaApi api, CollectorStore store) {
+    TrafficCatalog(MontoyaApi api) {
         this.api = api;
-        this.store = store;
     }
 
     record UserCount(String label, int records) {}
@@ -46,12 +44,9 @@ final class TrafficCatalog {
                 String label = UserLabeler.readNote(annotations.notes(), profile);
                 if (!label.isEmpty()) counts.merge(label, 1, Integer::sum);
             }
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException ex) {
             proxyUnavailable = true;
-        }
-        for (var entry : store.all()) {
-            if (cancelled.getAsBoolean()) break;
-            if (!entry.userCode().isEmpty()) counts.merge(entry.userCode(), 1, Integer::sum);
+            api.logging().logToError("Could not read Proxy history for user directory.", ex);
         }
         return new Users(counts.entrySet().stream().map(entry -> new UserCount(entry.getKey(), entry.getValue()))
                 .toList(), proxyUnavailable);
@@ -64,12 +59,11 @@ final class TrafficCatalog {
     Stream<CapturedEntry> stream(Set<TrafficSource> selected, CaptureProfile profile, String host) {
         Stream<CapturedEntry> project = Stream.empty();
         for (TrafficSource source : TrafficSource.values()) {
-            if (selected.contains(source) && !source.toolTraffic() && source != TrafficSource.ARCHIVE) {
+            if (selected.contains(source)) {
                 project = Stream.concat(project, deferred(() -> availableSource(source, profile, host)));
             }
         }
-        Stream<CapturedEntry> archive = store.all().stream().filter(entry -> selected.contains(entry.source()));
-        return Stream.concat(project, archive).filter(Objects::nonNull)
+        return project.filter(Objects::nonNull)
                 .filter(entry -> matchesHost(host, entry.requestResponse().request().httpService()));
     }
 
@@ -88,21 +82,12 @@ final class TrafficCatalog {
                         .resolve(proxyHistory(host), cancelled).item();
                 var annotations = nativeRow == null ? null : nativeRow.annotations();
                 return annotations == null ? "" : UserLabeler.readNote(annotations.notes(), profile);
-            } catch (RuntimeException ignored) {
+            } catch (RuntimeException ex) {
+                api.logging().logToError("Could not resolve selected user from Proxy history.", ex);
                 return "";
             }
         }
-
-        String endpoint = CapturedEntry.endpoint(exchange.request());
-        String label = null;
-        for (var entry : store.all()) {
-            if (cancelled.getAsBoolean()) return "";
-            if (entry.source() != selected.source() || !endpoint.equals(CapturedEntry.endpoint(entry.requestResponse().request()))
-                    || !selected.matches(entry)) continue;
-            if (entry.userCode().isEmpty() || label != null && !label.equals(entry.userCode())) return "";
-            label = entry.userCode();
-        }
-        return Objects.toString(label, "");
+        return "";
     }
 
     static Stream<CapturedEntry> includeSelected(Stream<CapturedEntry> records, CapturedEntry selected) {
@@ -148,7 +133,7 @@ final class TrafficCatalog {
         try {
             return projectSource(source, profile, host);
         } catch (RuntimeException ex) {
-            api.logging().logToError(source.label + " could not be opened (" + ex.getClass().getSimpleName() + ").");
+            api.logging().logToError(source.label + " could not be opened.", ex);
             return Stream.empty();
         }
     }
@@ -157,7 +142,11 @@ final class TrafficCatalog {
         return switch (source) {
             case PROXY -> proxyHistory(host).stream().map(item -> {
                 var request = ProxyMessages.request(item);
-                if (request == null || request.httpService() == null || !matchesHost(host, request.httpService())) return null;
+                if (request == null) return null;
+                if (request.httpService() == null && item.httpService() != null) {
+                    request = request.withService(item.httpService());
+                }
+                if (request.httpService() == null || !matchesHost(host, request.httpService())) return null;
                 var time = item.time();
                 var exchange = HttpRequestResponse.httpRequestResponse(request, ProxyMessages.response(item));
                 return record(exchange, item.annotations(), time == null ? 0 : time.toInstant().toEpochMilli(),
@@ -168,7 +157,6 @@ final class TrafficCatalog {
             case FINDINGS -> api.siteMap().issues().stream().flatMap(issue -> issue.requestResponses().stream())
                     .map(exchange -> record(exchange, exchange.annotations(), 0, source, 0, profile));
             case ORGANIZER -> organizerItems().map(exchange -> record(exchange, exchange.annotations(), 0, source, 0, profile));
-            default -> Stream.empty();
         };
     }
 
@@ -185,7 +173,13 @@ final class TrafficCatalog {
 
     static CapturedEntry record(HttpRequestResponse exchange, Annotations annotations, long time,
                                 TrafficSource source, int listener, CaptureProfile profile) {
-        if (exchange == null || exchange.request() == null || exchange.request().httpService() == null) return null;
+        if (exchange == null || exchange.request() == null) return null;
+        var request = exchange.request();
+        if (request.httpService() == null && exchange.httpService() != null) {
+            exchange = HttpRequestResponse.httpRequestResponse(request.withService(exchange.httpService()), exchange.response());
+            request = exchange.request();
+        }
+        if (request.httpService() == null) return null;
         String notes = annotations == null ? null : annotations.notes();
         String label = UserLabeler.readNote(notes, profile);
         boolean annotated = annotations != null && ((notes != null && !notes.isBlank()) || annotations.hasHighlightColor());
@@ -198,8 +192,8 @@ final class TrafficCatalog {
             Object result = ORGANIZER_ITEMS.invoke(api.organizer());
             return result instanceof Collection<?> items ? items.stream().filter(HttpRequestResponse.class::isInstance)
                     .map(HttpRequestResponse.class::cast) : Stream.empty();
-        } catch (ReflectiveOperationException | RuntimeException ignored) {
-            api.logging().logToError("Organizer items could not be read.");
+        } catch (ReflectiveOperationException | RuntimeException ex) {
+            api.logging().logToError("Organizer items could not be read.", ex);
             return Stream.empty();
         }
     }

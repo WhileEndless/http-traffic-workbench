@@ -1,5 +1,7 @@
 package trafficworkbench;
 
+import burp.api.montoya.logging.Logging;
+
 import javax.swing.*;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
@@ -10,6 +12,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 final class UserDirectoryPanel extends JPanel {
@@ -22,15 +25,17 @@ final class UserDirectoryPanel extends JPanel {
     private final JButton action;
     private final TrafficCatalog catalog;
     private final Supplier<CaptureProfile> profile;
+    private final Logging logging;
     private SwingWorker<TrafficCatalog.Users, Void> worker;
     private boolean proxyUnavailable;
     private boolean failed;
 
-    UserDirectoryPanel(TrafficCatalog catalog, Supplier<CaptureProfile> profile, JButton action) {
+    UserDirectoryPanel(TrafficCatalog catalog, Supplier<CaptureProfile> profile, JButton action, Logging logging) {
         super(new BorderLayout(0, 8));
         this.catalog = catalog;
         this.profile = profile;
         this.action = action;
+        this.logging = logging;
         setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
         var controls = new JPanel(new BorderLayout(8, 0));
         controls.add(ExtractDialog.labeled("Find user", query), BorderLayout.CENTER);
@@ -79,9 +84,17 @@ final class UserDirectoryPanel extends JPanel {
         CaptureProfile settings = profile.get();
         refresh.setEnabled(false);
         failed = false;
+        var logged = new AtomicBoolean();
         worker = new SwingWorker<>() {
             @Override protected TrafficCatalog.Users doInBackground() {
-                return catalog.users(settings, this::isCancelled);
+                try {
+                    return catalog.users(settings, this::isCancelled);
+                } catch (Exception ex) {
+                    if (!isCancelled() && logged.compareAndSet(false, true) && logging != null) {
+                        logging.logToError("Could not load user directory.", ex);
+                    }
+                    throw ex;
+                }
             }
 
             @Override protected void done() {
@@ -98,7 +111,12 @@ final class UserDirectoryPanel extends JPanel {
                 } catch (InterruptedException ex) {
                     Thread.currentThread().interrupt();
                     failed = true;
-                } catch (ExecutionException | CancellationException ex) {
+                } catch (CancellationException ignored) {
+                    failed = true;
+                } catch (ExecutionException ex) {
+                    if (logged.compareAndSet(false, true) && logging != null) {
+                        logging.logToError("Could not load user directory.", ex.getCause());
+                    }
                     failed = true;
                 }
                 updateStatus();

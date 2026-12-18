@@ -32,7 +32,6 @@ final class SearchPanel extends JPanel {
     private static final String[] COLUMNS = {"Relevance", "User", "URL", "Tool", "Side", "Field", "Value", "Match"};
 
     private final MontoyaApi api;
-    private final CollectorStore store;
     private final ScanQueue scans;
     private final Supplier<CaptureProfile> profile;
     private final Context context;
@@ -81,8 +80,6 @@ final class SearchPanel extends JPanel {
     private ResultRow selectedPreview;
     private ResultRow displayedPreview;
     private burp.api.montoya.http.message.HttpRequestResponse displayedExchange;
-    private final Timer responseRefresh = new Timer(400, event -> waitForResponse());
-    private int responseChecks;
     private final JComboBox<ResultPages.Filter> resultFilter = new JComboBox<>(ResultPages.Filter.values());
     private final JCheckBox hideOriginUser = new JCheckBox("Hide source user");
     private final ResultPages pages = new ResultPages();
@@ -94,11 +91,10 @@ final class SearchPanel extends JPanel {
     private String referenceHost = "";
     private String userFilter;
 
-    SearchPanel(MontoyaApi api, CollectorStore store, ScanQueue scans, Supplier<CaptureProfile> profile,
+    SearchPanel(MontoyaApi api, ScanQueue scans, Supplier<CaptureProfile> profile,
                 Dataset initialDataset, Context context, Runnable closeDialog) {
         super(new BorderLayout(0, 8));
         this.api = api;
-        this.store = store;
         this.scans = scans;
         this.profile = profile;
         this.context = context;
@@ -113,7 +109,6 @@ final class SearchPanel extends JPanel {
                 ? Set.of(TrafficSource.PROXY) : java.util.EnumSet.allOf(TrafficSource.class);
         sources = new SourcePicker("Sources", allowedSources, initialDataset.sources());
         sources.whenClosed(this::sourcesChanged);
-        if (initialDataset == Dataset.ARCHIVE) status.setText("Search saved, imported, or captured traffic.");
         resultFilter.setSelectedItem(ResultPages.Filter.ALL);
         query.setText(initialQuery);
         mode.setSelectedItem(Mode.AUTO);
@@ -130,7 +125,7 @@ final class SearchPanel extends JPanel {
                     : "The cookie value is hidden. Use Sources and Advanced to narrow the trace.");
             status.setText("Tracing the selected cookie across the chosen HTTP sources.");
         }
-        editors = new ExchangeView(api);
+        editors = new ExchangeView(api, status::setText);
         previewTimer.setRepeats(false);
         build(closeDialog);
     }
@@ -275,6 +270,7 @@ final class SearchPanel extends JPanel {
                 queuePreview();
             }
         });
+        installTableContextMenu();
         var results = new JPanel(new BorderLayout(0, 4));
         var resultTools = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         resultTools.add(labeled("Results", resultFilter));
@@ -377,7 +373,7 @@ final class SearchPanel extends JPanel {
         var apply = new JButton("Apply");
         var clear = new JButton("All users");
         var cancel = new JButton("Cancel");
-        var directory = new UserDirectoryPanel(new TrafficCatalog(api, store), profile, apply);
+        var directory = new UserDirectoryPanel(new TrafficCatalog(api), profile, apply, api.logging());
         var actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 6));
         actions.add(clear);
         actions.add(cancel);
@@ -550,7 +546,6 @@ final class SearchPanel extends JPanel {
         lastSources = null;
         cancel();
         previewTimer.stop();
-        responseRefresh.stop();
         selectedPreview = null;
         displayedPreview = null;
         editors.show(null);
@@ -558,7 +553,7 @@ final class SearchPanel extends JPanel {
 
     void windowFocused() {
         if (selectedPreview != displayedPreview || selectedPreview != null
-                && selectedPreview.entry.latest().requestResponse() != displayedExchange) {
+                && selectedPreview.entry.requestResponse() != displayedExchange) {
             previewTimer.restart();
         }
     }
@@ -571,14 +566,13 @@ final class SearchPanel extends JPanel {
             setReferenceHost(row.entry.requestResponse().request().httpService());
         }
         if (row == selectedPreview) return;
-        responseRefresh.stop();
         selectedPreview = row;
         previewTimer.restart();
     }
 
     private void showPreview() {
         var row = selectedPreview;
-        var exchange = row == null ? null : row.entry.latest().requestResponse();
+        var exchange = row == null ? null : row.entry.requestResponse();
         if (row == displayedPreview && exchange == displayedExchange) return;
         var window = SwingUtilities.getWindowAncestor(this);
         if (window != null && !window.isFocused()) return;
@@ -589,17 +583,100 @@ final class SearchPanel extends JPanel {
         displayedPreview = row;
         displayedExchange = exchange;
         if (keepTableFocus) table.requestFocusInWindow();
-        if (row != null && row.entry.awaitingResponse()) {
-            responseChecks = 25;
-            responseRefresh.restart();
+    }
+
+    private void installTableContextMenu() {
+        var popup = new JPopupMenu();
+        var sendRepeater = new JMenuItem("Send to Repeater");
+        var sendOrganizer = new JMenuItem("Send to Organizer");
+        var copyUrl = new JMenuItem("Copy URL");
+        var copyRows = new JMenuItem("Copy selected rows");
+        sendRepeater.addActionListener(event -> sendSelected(true));
+        sendOrganizer.addActionListener(event -> sendSelected(false));
+        copyUrl.addActionListener(event -> copySelectedUrl());
+        copyRows.addActionListener(event -> copy(true));
+        popup.add(sendRepeater);
+        popup.add(sendOrganizer);
+        popup.addSeparator();
+        popup.add(copyUrl);
+        popup.add(copyRows);
+        table.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override public void mousePressed(java.awt.event.MouseEvent event) { showPopup(event); }
+            @Override public void mouseReleased(java.awt.event.MouseEvent event) { showPopup(event); }
+
+            private void showPopup(java.awt.event.MouseEvent event) {
+                if (!event.isPopupTrigger()) return;
+                int row = table.rowAtPoint(event.getPoint());
+                if (row >= 0 && !table.isRowSelected(row)) {
+                    table.setRowSelectionInterval(row, row);
+                }
+                boolean hasSelection = table.getSelectedRowCount() > 0;
+                sendRepeater.setEnabled(hasSelection);
+                sendOrganizer.setEnabled(hasSelection);
+                copyUrl.setEnabled(hasSelection);
+                copyRows.setEnabled(hasSelection);
+                popup.show(event.getComponent(), event.getX(), event.getY());
+            }
+        });
+    }
+
+    private void sendSelected(boolean toRepeater) {
+        int[] selected = table.getSelectedRows();
+        if (selected.length == 0) return;
+        var exchanges = new java.util.ArrayList<burp.api.montoya.http.message.HttpRequestResponse>();
+        var seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<burp.api.montoya.http.message.HttpRequestResponse, Boolean>());
+        for (int index : selected) {
+            if (index < 0 || index >= model.current.size()) continue;
+            var exchange = model.current.get(index).entry.requestResponse();
+            if (exchange != null && seen.add(exchange)) {
+                exchanges.add(exchange);
+            }
+        }
+        if (exchanges.isEmpty()) return;
+        if (toRepeater && exchanges.size() > 10 && !Dialogs.confirm(this,
+                "Send " + exchanges.size() + " requests to Burp Repeater?",
+                "Send to Repeater", "Send " + exchanges.size() + " requests")) {
+            return;
+        }
+        int sent = 0;
+        String lastTarget = "";
+        for (var exchange : exchanges) {
+            try {
+                if (toRepeater) {
+                    var req = ExchangeView.requestWithService(exchange);
+                    if (req == null || req.httpService() == null) continue;
+                    api.repeater().sendToRepeater(req);
+                    lastTarget = ExchangeView.formatService(req.httpService());
+                } else {
+                    var normalized = ExchangeView.exchangeWithService(exchange);
+                    if (normalized == null || normalized.request() == null || normalized.request().httpService() == null) continue;
+                    api.organizer().sendToOrganizer(normalized);
+                    lastTarget = ExchangeView.formatService(normalized.request().httpService());
+                }
+                sent++;
+            } catch (RuntimeException ex) {
+                api.logging().logToError(toRepeater ? "Could not send request to Repeater." : "Could not send exchange to Organizer.", ex);
+            }
+        }
+        if (sent == 1) {
+            status.setText((toRepeater ? "Sent to Repeater · " : "Sent to Organizer · ") + lastTarget);
+        } else if (sent > 1) {
+            status.setText(sent + (toRepeater ? " requests sent to Repeater." : " exchanges sent to Organizer."));
+        } else {
+            status.setText(toRepeater ? "Could not send selection to Repeater." : "Could not send selection to Organizer.");
         }
     }
 
-    private void waitForResponse() {
-        var row = selectedPreview;
-        if (row == null || !row.entry.awaitingResponse() || --responseChecks <= 0) {
-            responseRefresh.stop();
-            showPreview();
+    private void copySelectedUrl() {
+        int row = table.getSelectedRow();
+        if (row < 0 || row >= model.current.size()) return;
+        var req = ExchangeView.requestWithService(model.current.get(row).entry.requestResponse());
+        if (req == null || req.httpService() == null) return;
+        try {
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(req.url()), null);
+            status.setText("URL copied to the clipboard.");
+        } catch (IllegalStateException ex) {
+            status.setText("The clipboard is busy. Try again.");
         }
     }
 
@@ -689,6 +766,7 @@ final class SearchPanel extends JPanel {
         private boolean firstBatch = true;
         private boolean pageDirty;
         private boolean countedScan;
+        private final java.util.concurrent.atomic.AtomicBoolean logged = new java.util.concurrent.atomic.AtomicBoolean();
         private volatile int scanned;
         private volatile String phase = "Reading selected sources";
         private volatile String originUser = "";
@@ -698,38 +776,45 @@ final class SearchPanel extends JPanel {
         }
 
         @Override protected SearchResults doInBackground() {
-            var catalog = new TrafficCatalog(api, store);
-            var selectedExchange = context.selectedExchange();
-            var selectedEntry = selectedExchange == null ? null : selectedExchange.entry(options.profile());
-            if (!options.needle().isEmpty()) {
-                originUser = catalog.selectedUser(selectedEntry, options.profile(), this::isCancelled);
-            }
-            Iterable<CapturedEntry> entries = loadEntries(catalog, selectedEntry);
-            var engine = new ExtractEngine(entries, -1, context.path(), options.depth(), options.siblings(),
-                    options.direction(), options.partial(), options.collapseRepeated(), this);
-            if (options.needle().isEmpty()) {
-                engine.browse();
-                batches.flush();
-                return new SearchResults(scanned, engine.truncated());
-            }
-            Mode selected = options.mode();
-            switch (selected) {
-                case KEY -> engine.runKeyFromContext(Arrays.stream(options.needle().split("[,\\n]"))
-                        .map(String::strip).filter(key -> !key.isEmpty()).distinct().toList(),
-                        options.depth() > 0 || options.needle().indexOf('%') >= 0 ? context.fields().get() : List.of());
-                case VALUE -> engine.runValueFromContext(options.needle(),
-                        options.depth() > 0 || options.needle().indexOf('%') >= 0 ? context.fields().get() : List.of(),
-                        context.selectionSide());
-                case TEXT -> {
-                    if (options.expression() == null) engine.runText(options.needle(), options.caseSensitive());
-                    else engine.runText(options.expression(), options.regex(), options.exclude());
+            try {
+                var catalog = new TrafficCatalog(api);
+                var selectedExchange = context.selectedExchange();
+                var selectedEntry = selectedExchange == null ? null : selectedExchange.entry(options.profile());
+                if (!options.needle().isEmpty()) {
+                    originUser = catalog.selectedUser(selectedEntry, options.profile(), this::isCancelled);
                 }
-                case AUTO -> engine.runAutoFromContext(options.needle(), context.fields().get(), options.caseSensitive(),
-                        context.selectionSide());
-                case COOKIE, COOKIE_ROTATION -> engine.runCookie(context.cookie(), options.traffic()::matches);
+                Iterable<CapturedEntry> entries = loadEntries(catalog, selectedEntry);
+                var engine = new ExtractEngine(entries, -1, context.path(), options.depth(), options.siblings(),
+                        options.direction(), options.partial(), options.collapseRepeated(), this);
+                if (options.needle().isEmpty()) {
+                    engine.browse();
+                    batches.flush();
+                    return new SearchResults(scanned, engine.truncated());
+                }
+                Mode selected = options.mode();
+                switch (selected) {
+                    case KEY -> engine.runKeyFromContext(Arrays.stream(options.needle().split("[,\\n]"))
+                            .map(String::strip).filter(key -> !key.isEmpty()).distinct().toList(),
+                            options.depth() > 0 || options.needle().indexOf('%') >= 0 ? context.fields().get() : List.of());
+                    case VALUE -> engine.runValueFromContext(options.needle(),
+                            options.depth() > 0 || options.needle().indexOf('%') >= 0 ? context.fields().get() : List.of(),
+                            context.selectionSide());
+                    case TEXT -> {
+                        if (options.expression() == null) engine.runText(options.needle(), options.caseSensitive());
+                        else engine.runText(options.expression(), options.regex(), options.exclude());
+                    }
+                    case AUTO -> engine.runAutoFromContext(options.needle(), context.fields().get(), options.caseSensitive(),
+                            context.selectionSide());
+                    case COOKIE, COOKIE_ROTATION -> engine.runCookie(context.cookie(), options.traffic()::matches);
+                }
+                batches.flush();
+                return new SearchResults(scanned, engine.truncated() || engine.discoveryLimited());
+            } catch (Exception ex) {
+                if (!isCancelled() && logged.compareAndSet(false, true)) {
+                    api.logging().logToError("Traffic search failed.", ex);
+                }
+                throw ex;
             }
-            batches.flush();
-            return new SearchResults(scanned, engine.truncated() || engine.discoveryLimited());
         }
 
         private Iterable<CapturedEntry> loadEntries(TrafficCatalog catalog, CapturedEntry active) {
@@ -745,7 +830,7 @@ final class SearchPanel extends JPanel {
                     }
                 } else {
                     records = records.filter(options.traffic()::matches);
-                    if (active != null && options.sources().contains(active.source())
+                    if (active != null && (active.source() == null || options.sources().contains(active.source()))
                             && TrafficCatalog.matchesHost(options.host(), active.requestResponse().request().httpService())
                             && options.traffic().matches(active)) {
                         records = TrafficCatalog.includeSelected(records, active);
@@ -806,13 +891,8 @@ final class SearchPanel extends JPanel {
             try {
                 SearchResults result = get();
                 if (pages.size(ResultPages.Filter.ALL) == 0) {
-                    if (result.scanned() == 0 && options.sources().stream()
-                            .allMatch(source -> source == TrafficSource.ARCHIVE || source.toolTraffic())) {
-                        emptyResults.setText("No archive traffic matched. Choose Proxy history in Sources to search recorded traffic.");
-                    } else {
-                        emptyResults.setText(options.needle().isEmpty()
-                                ? "No traffic matches the selected filters." : "No matches. Try another search term.");
-                    }
+                    emptyResults.setText(options.needle().isEmpty()
+                            ? "No traffic matches the selected filters." : "No matches. Try another search term.");
                 }
                 status.setText(matchSummary() + " · " + result.scanned() + " records scanned"
                         + (result.limited() ? " · Search limit reached" : ""));
@@ -824,7 +904,9 @@ final class SearchPanel extends JPanel {
             } catch (ExecutionException ex) {
                 status.setText("Search failed. See the extension error log.");
                 if (pages.size(ResultPages.Filter.ALL) == 0) emptyResults.setText("Search failed.");
-                api.logging().logToError("Traffic search failed.", ex.getCause());
+                if (logged.compareAndSet(false, true)) {
+                    api.logging().logToError("Traffic search failed.", ex.getCause());
+                }
             }
         }
     }
@@ -852,7 +934,7 @@ final class SearchPanel extends JPanel {
                 case 0 -> match.relevance;
                 case 1 -> match.userCode.isEmpty() ? "—" : match.userCode;
                 case 2 -> match.endpoint;
-                case 3 -> match.entry.source().label;
+                case 3 -> TrafficSource.label(match.entry.source());
                 case 4 -> match.source;
                 case 5 -> match.key;
                 case 6 -> match.value;

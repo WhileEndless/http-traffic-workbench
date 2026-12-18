@@ -13,7 +13,7 @@ record CapturedEntry(String userCode, String method, String path, short statusCo
     }
 
     static CapturedEntry of(String label, HttpRequestResponse exchange, long time) {
-        return of(label, exchange, time, TrafficSource.ARCHIVE, 0, false);
+        return of(label, exchange, time, TrafficSource.PROXY, 0, false);
     }
 
     static CapturedEntry of(String label, HttpRequestResponse exchange, long time, TrafficSource source,
@@ -36,28 +36,6 @@ record CapturedEntry(String userCode, String method, String path, short statusCo
 
     boolean hasResponse() {
         return requestResponse.response() != null;
-    }
-
-    void awaitCompletion() {
-        cache.awaitingResponse = true;
-    }
-
-    boolean awaitingResponse() {
-        return cache.awaitingResponse && cache.completed == null;
-    }
-
-    void attachCompletion(CapturedEntry completed) {
-        cache.completed = completed;
-    }
-
-    CapturedEntry latest() {
-        var completed = cache.completed;
-        return completed == null ? this : completed;
-    }
-
-    int size() {
-        return requestResponse.request().toByteArray().length()
-                + (requestResponse.response() == null ? 0 : requestResponse.response().toByteArray().length());
     }
 
     boolean matches(CapturedEntry other) {
@@ -86,8 +64,6 @@ record CapturedEntry(String userCode, String method, String path, short statusCo
     record Key(String host, int port, boolean secure, String user, String method, String path, TrafficSource source) {}
 
     private static final class Cache {
-        private volatile CapturedEntry completed;
-        private volatile boolean awaitingResponse;
         private volatile long hash;
         private volatile boolean hashed;
     }

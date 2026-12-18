@@ -19,7 +19,7 @@ final class LogoutFields {
     private final JTextField statuses = new JTextField(16);
     private final JTextField request = new JTextField(25);
     private final JTextField response = new JTextField(25);
-    private final JLabel bodyConditions = new JLabel("Body conditions are set in Project settings.");
+    private final JLabel bodyConditions = new JLabel("Body conditions are set in Burp Settings → Extensions.");
     private final List<JTextField> inputs = List.of(path, method, statuses, request, response);
     private final boolean exactPathByDefault;
     private boolean editable = true;

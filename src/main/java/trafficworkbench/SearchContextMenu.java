@@ -4,9 +4,8 @@ import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.core.Range;
 import burp.api.montoya.http.message.HttpMessage;
 import burp.api.montoya.http.message.HttpRequestResponse;
-import burp.api.montoya.core.ToolType;
-import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
 import burp.api.montoya.ui.contextmenu.AuditIssueContextMenuEvent;
+import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
 import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
 import burp.api.montoya.ui.contextmenu.MessageEditorHttpRequestResponse;
 
@@ -31,17 +30,15 @@ final class SearchContextMenu implements ContextMenuItemsProvider {
     private static final int SELECTION_LIMIT = 8192;
 
     private final MontoyaApi api;
-    private final CollectorStore store;
     private final Supplier<CaptureProfile> profile;
-    private final ProfileDialog.SaveProfile saveProfile;
+    private final WorkbenchSettingsPanel.SaveProfile saveProfile;
     private final Set<HistoryLabelDialog> historyDialogs = new HashSet<>();
     private final ScanQueue scans = new ScanQueue();
     private final Set<ExtractDialog> dialogs = new HashSet<>();
     private volatile boolean closed;
 
-    SearchContextMenu(MontoyaApi api, CollectorStore store, Supplier<CaptureProfile> profile, ProfileDialog.SaveProfile saveProfile) {
+    SearchContextMenu(MontoyaApi api, Supplier<CaptureProfile> profile, WorkbenchSettingsPanel.SaveProfile saveProfile) {
         this.api = api;
-        this.store = store;
         this.profile = profile;
         this.saveProfile = saveProfile;
     }
@@ -80,9 +77,7 @@ final class SearchContextMenu implements ContextMenuItemsProvider {
         } else {
             return List.of();
         }
-        var tool = event.toolType();
-        var origin = tool == ToolType.PROXY ? TrafficSource.PROXY
-                : tool == ToolType.LOGGER ? TrafficSource.ARCHIVE : TrafficSource.forTool(tool);
+        var origin = TrafficSource.forTool(event.toolType());
         var selectedExchange = anchor == null ? null : new ExtractDialog.SelectedExchange(anchor, origin);
         var context = new ExtractDialog.Context(selection, path, source, null, selectedExchange, anchorSide);
         JMenuItem menu = new JMenuItem(selection.isEmpty()
@@ -106,14 +101,6 @@ final class SearchContextMenu implements ContextMenuItemsProvider {
             trace.addActionListener(click -> openCookieTrace(anchor, side));
             items.add(trace);
         }
-        if (tool == ToolType.LOGGER || origin.toolTraffic()) {
-            List<HttpRequestResponse> selected = messages.isEmpty() && anchor != null ? List.of(anchor) : messages;
-            JMenuItem add = new JMenuItem(selected.size() == 1 ? "HTTP Traffic Workbench · Archive this exchange"
-                    : "HTTP Traffic Workbench · Archive selected exchanges");
-            add.setToolTipText("Save the full request and response for later searches in the extension archive.");
-            add.addActionListener(click -> archive(selected, List.of(), origin));
-            items.add(add);
-        }
         return items;
     }
 
@@ -123,40 +110,7 @@ final class SearchContextMenu implements ContextMenuItemsProvider {
         if (issues.isEmpty()) return List.of();
         var search = new JMenuItem("HTTP Traffic Workbench · Search traffic…");
         search.addActionListener(click -> open(ExtractDialog.Dataset.ALL, ExtractDialog.Context.empty()));
-        var add = new JMenuItem("HTTP Traffic Workbench · Add issue evidence to archive");
-        add.addActionListener(click -> archive(List.of(), issues, TrafficSource.ARCHIVE));
-        return List.of(search, add);
-    }
-
-    private void archive(List<HttpRequestResponse> selected,
-                         List<burp.api.montoya.scanner.audit.issues.AuditIssue> issues, TrafficSource origin) {
-        var currentProfile = profile.get();
-        var worker = new javax.swing.SwingWorker<Void, Void>() {
-            @Override protected Void doInBackground() {
-                long time = System.currentTimeMillis();
-                var evidence = issues.stream().flatMap(issue -> issue.requestResponses().stream());
-                var records = java.util.stream.Stream.concat(selected.stream(), evidence)
-                        .filter(java.util.Objects::nonNull)
-                        .limit(2_000)
-                        .map(exchange -> TrafficCatalog.record(exchange, exchange.annotations(), time, origin, 0, currentProfile))
-                        .filter(java.util.Objects::nonNull).toList();
-                int accepted = store.addAll(records);
-                api.logging().logToOutput(accepted + " selected messages added to the traffic archive.");
-                return null;
-            }
-
-            @Override protected void done() {
-                if (closed || isCancelled()) return;
-                try {
-                    get();
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                } catch (java.util.concurrent.ExecutionException ex) {
-                    api.logging().logToError("Could not archive the selected messages.", ex.getCause());
-                }
-            }
-        };
-        if (!scans.submit(worker)) api.logging().logToError("The scan queue is full. Try adding the selection again.");
+        return List.of(search);
     }
 
     void openCookieTrace(HttpRequestResponse exchange, CaptureProfile.Source side) {
@@ -182,7 +136,7 @@ final class SearchContextMenu implements ContextMenuItemsProvider {
         if (closed) {
             return;
         }
-        var dialog = new ExtractDialog(api, store, scans, profile, dataset, context);
+        var dialog = new ExtractDialog(api, scans, profile, dataset, context);
         dialogs.add(dialog);
         dialog.addWindowListener(new WindowAdapter() {
             @Override public void windowClosed(WindowEvent event) { dialogs.remove(dialog); }

@@ -1,5 +1,14 @@
 # Release notes
 
+## 1.4.0
+
+- Target **Burp Suite Professional 2025.5+** to align multi-source plain-text/regex search with Burp Professional's Cross-Tool Search edition tier.
+- Remove the custom persistent traffic archive, `Archive` table tab, multi-tool capture store, TSV/Logger CSV import-export, and right-click archive collection actions so the workbench focuses on **session-aware user attribution**, **cookie tracing**, and **structured cross-exchange search** over Burp's native sources (**Proxy history**, **Target Site Map**, **Scanner findings**, and **Organizer**). Existing v1/v2 project profiles remain backward-compatible and legacy archive data is cleaned up automatically.
+- Migrate project configuration from a custom modal dialog to Burp's native **Settings → Extensions → HTTP Traffic Workbench** panel (`SettingsPanel` via `api.userInterface().registerSettingsPanel()`).
+- Make live Proxy labeling lock-free and non-blocking on Burp proxy threads: `handleRequestToBeSent` and `handleResponseToBeSent` perform O(1) lock-free lookups without reading message bodies, while body parsing, session transitions, and coalesced Proxy history note backfilling run asynchronously on dedicated background workers.
+- Wrap all background `SwingWorker` and executor task boundaries in explicit `try/catch` blocks logging failures to `api.logging().logToError()`.
+- Display the target `HttpService` (`https://host:port`) in search result previews and add **Send to Repeater**, **Send to Organizer**, and **Copy URL** actions (both in the preview bar and the results table right-click menu) with `HttpService` preserved intact.
+
 ## 1.3.1
 
 - Fix false session drops during concurrent requests when responses refresh the same session cookie (`Set-Cookie` sliding expiry) or combine an expired/cleared cookie header with a single active replacement value.

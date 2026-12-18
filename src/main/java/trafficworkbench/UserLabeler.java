@@ -11,12 +11,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 final class UserLabeler {
     private static final int MAX_SESSIONS = 2_000;
     private static final SessionKey ANY_COOKIE_KEY = new SessionKey("*", 0, false, "*");
     private final Map<SessionKey, Session> sessions = new LinkedHashMap<>(16, 0.75f, true);
+    private final ConcurrentHashMap<SessionKey, Session> visibleSessions = new ConcurrentHashMap<>();
     private long nextSessionNumber = 1;
 
     record Outcome(String label, SessionActivity.EventType event, String eventUser, String detail) {}
@@ -100,27 +102,23 @@ final class UserLabeler {
         return outcome;
     }
 
-    synchronized String labelForRequest(CaptureProfile.Compiled profile, HttpRequest request, int limit, long now) {
+    /** Lock-free, header-only session lookup safe to call directly on Burp proxy threads. */
+    String fastLabelForRequest(CaptureProfile.Compiled profile, HttpRequest request, long now) {
         var settings = profile.settings();
-        if (settings.expression().isEmpty()) {
+        if (settings.expression().isEmpty() || !settings.tracksSessions()) {
             return "";
         }
-        boolean logoutRequest = profile.logout().matchesRequest(request, limit);
-        boolean start = !logoutRequest && profile.canIdentify(request, limit);
-        boolean newLogin = start && profile.hasExplicitStart();
-        if (start && (settings.source() == CaptureProfile.Source.REQUEST
-                || settings.source() == CaptureProfile.Source.REQUEST_FIRST)) {
-            String direct = profile.identify(request, request.query(), limit);
-            if (!direct.isEmpty()) {
-                return direct;
+        if (profile.hasExplicitStart()) {
+            if (profile.matchesStartHeader(request)) {
+                return "";
             }
-        }
-        if (newLogin || !settings.tracksSessions()) {
+        } else if (settings.source() == CaptureProfile.Source.REQUEST
+                || settings.source() == CaptureProfile.Source.REQUEST_FIRST) {
             return "";
         }
         long ttl = settings.sessionMinutes() * 60_000L;
         if (settings.ignoreSessionCookie()) {
-            Session existing = sessions.get(ANY_COOKIE_KEY);
+            Session existing = visibleSessions.get(ANY_COOKIE_KEY);
             return existing != null && now >= existing.availableAt && !expired(existing, now, ttl)
                     ? existing.user : "";
         }
@@ -130,11 +128,11 @@ final class UserLabeler {
         if (incoming.isEmpty()) {
             return "";
         }
-        SessionKey key = resolveIncomingKey(request, incoming, now, ttl);
+        SessionKey key = resolveVisibleKey(request, incoming, now, ttl);
         if (key == null) {
             return "";
         }
-        Session existing = sessions.get(key);
+        Session existing = visibleSessions.get(key);
         return existing != null && now >= existing.availableAt && !expired(existing, now, ttl)
                 ? existing.user : "";
     }
@@ -146,15 +144,28 @@ final class UserLabeler {
                 if (!sessions.containsKey(entry.getKey())) {
                     Session source = entry.getValue();
                     long id = nextSessionNumber++;
-                    sessions.put(entry.getKey(), new Session(id, source.user, source.startedAt, source.lastSeen,
+                    putSession(entry.getKey(), new Session(id, source.user, source.startedAt, source.lastSeen,
                             source.expiresAt, source.availableAt, source.labeledCount,
                             source.host, source.port, source.secure));
-                    if (sessions.size() > MAX_SESSIONS) {
-                        sessions.remove(sessions.keySet().iterator().next());
-                    }
                 }
             }
         }
+    }
+
+    private void putSession(SessionKey key, Session session) {
+        sessions.put(key, session);
+        visibleSessions.put(key, session);
+        if (sessions.size() > MAX_SESSIONS) {
+            SessionKey oldest = sessions.keySet().iterator().next();
+            sessions.remove(oldest);
+            visibleSessions.remove(oldest);
+        }
+    }
+
+    private Session removeSession(SessionKey key) {
+        if (key == null) return null;
+        visibleSessions.remove(key);
+        return sessions.remove(key);
     }
 
     private static void recordOutcome(SessionActivity activity, CaptureProfile settings, HttpRequest request,
@@ -172,15 +183,14 @@ final class UserLabeler {
         }
     }
 
-    synchronized boolean hasSession() {
-        return !sessions.isEmpty();
+    boolean hasSession() {
+        return !visibleSessions.isEmpty();
     }
 
-    synchronized List<SessionActivity.ActiveSession> activeSessions(String cookieName, long now, long idleTimeoutMs) {
-        if (sessions.isEmpty()) return List.of();
+    List<SessionActivity.ActiveSession> activeSessions(String cookieName, long now, long idleTimeoutMs) {
+        if (visibleSessions.isEmpty()) return List.of();
         var active = new ArrayList<SessionActivity.ActiveSession>();
-        for (var entry : sessions.entrySet()) {
-            Session session = entry.getValue();
+        for (Session session : visibleSessions.values()) {
             if (expired(session, now, idleTimeoutMs)) continue;
             active.add(new SessionActivity.ActiveSession(
                     session.id, session.user, session.host, session.port, session.secure,
@@ -197,7 +207,7 @@ final class UserLabeler {
         Session existing = sessions.get(ANY_COOKIE_KEY);
         if (existing != null && now < existing.availableAt) {
             if (loggedOut) {
-                boolean removed = sessions.remove(ANY_COOKIE_KEY) != null;
+                boolean removed = removeSession(ANY_COOKIE_KEY) != null;
                 return new Outcome(direct, SessionActivity.EventType.LOGOUT_CONFIRMED,
                         direct.isEmpty() ? existing.user : direct,
                         removed ? "Session ended" : "Logout matched (no active session)");
@@ -218,13 +228,13 @@ final class UserLabeler {
         if (existing != null && expired(existing, now, ttl)) {
             expiredSession = existing;
             expiredReason = "Idle timeout exceeded";
-            sessions.remove(ANY_COOKIE_KEY);
+            removeSession(ANY_COOKIE_KEY);
             existing = null;
         }
         String previous = existing == null || newLogin ? "" : existing.user;
         String label = direct.isEmpty() ? previous : direct;
         if (loggedOut) {
-            Session removed = sessions.remove(ANY_COOKIE_KEY);
+            Session removed = removeSession(ANY_COOKIE_KEY);
             String user = !label.isEmpty() ? label : expiredSession != null ? expiredSession.user : "";
             return new Outcome(label, SessionActivity.EventType.LOGOUT_CONFIRMED, user,
                     removed != null ? "Session ended" : "Logout matched (no active session)");
@@ -245,7 +255,7 @@ final class UserLabeler {
             String host = reusingExisting ? existing.host : (service == null ? "" : service.host().toLowerCase(Locale.ROOT));
             int port = reusingExisting ? existing.port : (service == null ? 0 : service.port());
             boolean secure = reusingExisting ? existing.secure : (service != null && service.secure());
-            sessions.put(ANY_COOKIE_KEY, new Session(id, label, startedAt, lastSeen, Long.MAX_VALUE, available, count,
+            putSession(ANY_COOKIE_KEY, new Session(id, label, startedAt, lastSeen, Long.MAX_VALUE, available, count,
                     host, port, secure));
             if (!logoutRejection.isEmpty()) {
                 return new Outcome(label, SessionActivity.EventType.LOGOUT_REJECTED, label, logoutRejection);
@@ -286,10 +296,10 @@ final class UserLabeler {
             boolean removed = false;
             if (newLogin || loggedOut || !updates.isEmpty()) {
                 for (String value : incoming) {
-                    if (sessions.remove(sessionKey(request, value)) != null) removed = true;
+                    if (removeSession(sessionKey(request, value)) != null) removed = true;
                 }
                 for (var update : updates) {
-                    if (sessions.remove(sessionKey(request, update.value())) != null) removed = true;
+                    if (removeSession(sessionKey(request, update.value())) != null) removed = true;
                 }
             }
             if (loggedOut) {
@@ -324,8 +334,8 @@ final class UserLabeler {
             boolean removed = false;
             String affectedUser = existing != null ? existing.user : destination.user;
             if (!sameCookieRefresh && (newLogin || loggedOut || update != null)) {
-                if (sessions.remove(key) != null) removed = true;
-                if (sessions.remove(newKey) != null) removed = true;
+                if (removeSession(key) != null) removed = true;
+                if (removeSession(newKey) != null) removed = true;
             }
             if (loggedOut) {
                 return new Outcome(direct, SessionActivity.EventType.LOGOUT_CONFIRMED,
@@ -351,7 +361,7 @@ final class UserLabeler {
         if (existing != null && expired(existing, now, ttl)) {
             expiredSession = existing;
             expiredReason = now >= existing.expiresAt ? "Cookie expired" : "Idle timeout exceeded";
-            sessions.remove(key);
+            removeSession(key);
             existing = null;
         }
         String previous = existing == null || newLogin ? "" : existing.user;
@@ -359,8 +369,8 @@ final class UserLabeler {
         boolean conflictingRotation = !newLogin && !label.isEmpty() && destination != null
                 && !expired(destination, now, ttl) && !destination.user.equals(label);
         if (loggedOut || conflictingRotation || update != null && update.expiredAt(responseTime) || newLogin && direct.isEmpty()) {
-            Session removedPrimary = sessions.remove(key);
-            Session removedNew = sessions.remove(newKey);
+            Session removedPrimary = removeSession(key);
+            Session removedNew = removeSession(newKey);
             boolean hadActive = removedPrimary != null || removedNew != null;
             if (loggedOut) {
                 String user = !label.isEmpty() ? label : expiredSession != null ? expiredSession.user : "";
@@ -396,7 +406,7 @@ final class UserLabeler {
             return new Outcome(label, null, "", "");
         } else if (update != null && label.isEmpty()) {
             // A response without a known session can reissue a previously observed cookie.
-            sessions.remove(newKey);
+            removeSession(newKey);
             if (!logoutRejection.isEmpty()) {
                 return new Outcome("", SessionActivity.EventType.LOGOUT_REJECTED, "", logoutRejection);
             }
@@ -407,7 +417,7 @@ final class UserLabeler {
         } else if (!label.isEmpty()) {
             boolean rotated = key != null && newKey != null && !newKey.equals(key);
             if (rotated) {
-                sessions.remove(key);
+                removeSession(key);
             }
             SessionKey current = newKey == null ? key : newKey;
             if (current != null) {
@@ -418,11 +428,8 @@ final class UserLabeler {
                 long id = reusingExisting ? existing.id : nextSessionNumber++;
                 long startedAt = reusingExisting ? existing.startedAt : Math.max(now, available);
                 long count = reusingExisting ? existing.labeledCount + 1 : 1;
-                sessions.put(current, new Session(id, label, startedAt, lastSeen, expiry, available, count,
+                putSession(current, new Session(id, label, startedAt, lastSeen, expiry, available, count,
                         current.host, current.port, current.secure));
-                if (sessions.size() > MAX_SESSIONS) {
-                    sessions.remove(sessions.keySet().iterator().next());
-                }
                 if (!logoutRejection.isEmpty()) {
                     return new Outcome(label, SessionActivity.EventType.LOGOUT_REJECTED, label, logoutRejection);
                 }
@@ -479,6 +486,15 @@ final class UserLabeler {
     }
 
     private SessionKey resolveIncomingKey(HttpRequest request, List<String> incoming, long now, long ttl) {
+        return resolveKey(sessions, request, incoming, now, ttl);
+    }
+
+    private SessionKey resolveVisibleKey(HttpRequest request, List<String> incoming, long now, long ttl) {
+        return resolveKey(visibleSessions, request, incoming, now, ttl);
+    }
+
+    private static SessionKey resolveKey(Map<SessionKey, Session> map, HttpRequest request, List<String> incoming,
+                                         long now, long ttl) {
         if (incoming.size() == 1) {
             return sessionKey(request, incoming.get(0));
         }
@@ -486,7 +502,7 @@ final class UserLabeler {
         for (String value : incoming) {
             SessionKey candidate = sessionKey(request, value);
             if (candidate == null) continue;
-            Session session = sessions.get(candidate);
+            Session session = map.get(candidate);
             if (session == null || expired(session, now, ttl)) continue;
             if (match != null) {
                 return null;

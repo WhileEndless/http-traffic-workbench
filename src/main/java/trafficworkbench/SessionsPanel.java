@@ -1,5 +1,7 @@
 package trafficworkbench;
 
+import burp.api.montoya.logging.Logging;
+
 import javax.swing.*;
 import javax.swing.table.AbstractTableModel;
 import java.awt.*;
@@ -7,6 +9,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
@@ -40,11 +43,11 @@ final class SessionsPanel extends JPanel {
     }
 
     private final Supplier<CaptureProfile> profile;
-    private final ProfileDialog.SaveProfile saveProfile;
+    private final WorkbenchSettingsPanel.SaveProfile saveProfile;
     private final SessionActivity activity;
     private final Supplier<List<SessionActivity.ActiveSession>> activeSessions;
     private final Runnable openLabelHistory;
-    private final Runnable openProjectSettings;
+    private final Logging logging;
 
     private final JLabel stateValue = plainLabel();
     private final JLabel scopeValue = plainLabel();
@@ -76,16 +79,16 @@ final class SessionsPanel extends JPanel {
     private boolean closed;
     private List<SessionActivity.Event> allEvents = List.of();
 
-    SessionsPanel(Supplier<CaptureProfile> profile, ProfileDialog.SaveProfile saveProfile,
+    SessionsPanel(Supplier<CaptureProfile> profile, WorkbenchSettingsPanel.SaveProfile saveProfile,
                   SessionActivity activity, Supplier<List<SessionActivity.ActiveSession>> activeSessions,
-                  Runnable openLabelHistory, Runnable openProjectSettings) {
+                  Runnable openLabelHistory, Logging logging) {
         super(new BorderLayout(0, 8));
         this.profile = profile;
         this.saveProfile = saveProfile;
         this.activity = activity;
         this.activeSessions = activeSessions;
         this.openLabelHistory = openLabelHistory;
-        this.openProjectSettings = openProjectSettings;
+        this.logging = logging;
         build();
         debounce.setRepeats(false);
         activity.setListener(() -> {
@@ -123,11 +126,9 @@ final class SessionsPanel extends JPanel {
         ruleActions.setBorder(BorderFactory.createEmptyBorder(4, 0, 0, 0));
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         JButton editWizard = new JButton("Label history…");
-        JButton editSettings = new JButton("Project settings…");
         editWizard.addActionListener(event -> openLabelHistory.run());
-        editSettings.addActionListener(event -> openProjectSettings.run());
         toggleLive.addActionListener(event -> toggleLiveLabeling());
-        for (var button : List.of(toggleLive, editWizard, editSettings)) buttons.add(button);
+        for (var button : List.of(toggleLive, editWizard)) buttons.add(button);
         ruleActions.add(buttons, BorderLayout.WEST);
         ruleActions.add(feedback, BorderLayout.CENTER);
         ruleCard.add(ruleActions, BorderLayout.SOUTH);
@@ -202,10 +203,10 @@ final class SessionsPanel extends JPanel {
         sessionsModel.update(sessions, current.sessionMinutes());
         if (sessions.isEmpty()) {
             sessionsEmpty.setText(!current.hasLabelRule()
-                    ? "No login rule configured. Use Label history or Project settings to define one."
+                    ? "No login rule configured. Use Label history or Burp Settings → Extensions to define one."
                     : !current.tracksSessions()
                     ? "No session cookie configured. Each matching message is labeled independently."
-                    : !current.annotate() && !current.collect()
+                    : !current.annotate()
                     ? "Live labeling is off. Enable live labeling to track active sessions."
                     : "No active tracked sessions yet. Matching logins will appear here.");
             sessionsLayout.show(sessionsCards, "empty");
@@ -250,8 +251,6 @@ final class SessionsPanel extends JPanel {
             stateValue.setText("Not configured");
         } else if (current.annotate()) {
             stateValue.setText("Live labeling on · Adding notes to Proxy history (existing notes preserved)");
-        } else if (current.collect() && current.tracksSessions()) {
-            stateValue.setText("Rule saved · Live Proxy notes off (tracking active for archive capture)");
         } else {
             stateValue.setText("Rule saved · Live labeling off (click Enable live labeling to track new Proxy traffic)");
         }
@@ -326,12 +325,11 @@ final class SessionsPanel extends JPanel {
         if (busy) return;
         CaptureProfile current = profile.get();
         CaptureProfile updated = new CaptureProfile(
-                current.collect(), current.persistArchive(), current.inScope(), current.hosts(),
-                current.path(), !current.annotate(), current.source(), current.locator(),
-                current.expression(), current.notePrefix(), current.sessionCookie(), current.logout(),
-                current.identityPath(), current.identityMethod(), current.identityRequestBody(),
-                current.successfulOnly(), current.sessionMinutes(), current.captureTools(),
-                current.ignoreSessionCookie());
+                current.inScope(), current.hosts(), current.path(), !current.annotate(),
+                current.source(), current.locator(), current.expression(), current.notePrefix(),
+                current.sessionCookie(), current.logout(), current.identityPath(),
+                current.identityMethod(), current.identityRequestBody(),
+                current.sessionMinutes(), current.ignoreSessionCookie());
         try {
             updated.compile();
         } catch (IllegalArgumentException ex) {
@@ -341,10 +339,18 @@ final class SessionsPanel extends JPanel {
         busy = true;
         toggleLive.setEnabled(false);
         feedback.setText("Updating profile…");
+        var logged = new AtomicBoolean();
         new SwingWorker<CaptureProfile, Void>() {
             @Override protected CaptureProfile doInBackground() throws Exception {
-                saveProfile.save(updated);
-                return updated;
+                try {
+                    saveProfile.save(updated);
+                    return updated;
+                } catch (Exception ex) {
+                    if (!isCancelled() && logged.compareAndSet(false, true) && logging != null) {
+                        logging.logToError("Could not update live labeling profile.", ex);
+                    }
+                    throw ex;
+                }
             }
 
             @Override protected void done() {
@@ -355,10 +361,15 @@ final class SessionsPanel extends JPanel {
                     feedback.setText(saved.annotate()
                             ? "Live Proxy labeling enabled."
                             : "Live Proxy labeling disabled.");
+                } catch (CancellationException ignored) {
+                    feedback.setText("Profile update cancelled.");
                 } catch (InterruptedException ex) {
                     Thread.currentThread().interrupt();
                     feedback.setText("Operation interrupted.");
                 } catch (ExecutionException ex) {
+                    if (logged.compareAndSet(false, true) && logging != null) {
+                        logging.logToError("Could not update live labeling profile.", ex.getCause());
+                    }
                     feedback.setText("Could not update profile: " + ex.getCause().getMessage());
                 }
                 refresh();

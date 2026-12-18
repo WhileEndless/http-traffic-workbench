@@ -11,17 +11,12 @@ import java.util.function.Supplier;
 
 final class ExtractDialog extends JDialog {
     enum Dataset {
-        ALL, HISTORY, ARCHIVE;
+        ALL, HISTORY;
 
         java.util.Set<TrafficSource> sources() {
             return switch (this) {
                 case ALL -> java.util.EnumSet.complementOf(java.util.EnumSet.of(TrafficSource.SITE_MAP));
                 case HISTORY -> java.util.Set.of(TrafficSource.PROXY);
-                case ARCHIVE -> {
-                    var selected = java.util.EnumSet.copyOf(TrafficSource.capturedSources());
-                    selected.add(TrafficSource.ARCHIVE);
-                    yield selected;
-                }
             };
         }
     }
@@ -55,11 +50,10 @@ final class ExtractDialog extends JDialog {
 
     private final SearchPanel panel;
 
-    ExtractDialog(MontoyaApi api, CollectorStore store, ScanQueue scans, Supplier<CaptureProfile> profile,
+    ExtractDialog(MontoyaApi api, ScanQueue scans, Supplier<CaptureProfile> profile,
                   Dataset initialDataset, Context context) {
-        super(api.userInterface().swingUtils().suiteFrame(), "HTTP Traffic Workbench · "
-                + (initialDataset == Dataset.ARCHIVE ? "Search archive" : "Search traffic"), false);
-        panel = new SearchPanel(api, store, scans, profile, initialDataset, context, this::dispose);
+        super(api.userInterface().swingUtils().suiteFrame(), "HTTP Traffic Workbench · Search traffic", false);
+        panel = new SearchPanel(api, scans, profile, initialDataset, context, this::dispose);
         api.userInterface().applyThemeToComponent(panel);
         setContentPane(panel);
         panel.bindDefaultAction(getRootPane());
@@ -93,5 +87,4 @@ final class ExtractDialog extends JDialog {
         panel.add(input);
         return panel;
     }
-
 }

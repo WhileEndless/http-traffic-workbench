@@ -1288,8 +1288,8 @@ final class ExtractEngine {
                 value.length(), value.hashCode(), preview);
         var previous = emitted.get(dedup);
         if (previous != null) {
-            if (!previous.entry.latest().hasResponse() && e.latest().hasResponse()) {
-                var complete = previous.withExchange(e.latest(), wireValue == null ? preview : clipWire(wireValue),
+            if (!previous.entry.hasResponse() && e.hasResponse()) {
+                var complete = previous.withExchange(e, wireValue == null ? preview : clipWire(wireValue),
                         editorSearch(matchedText, key));
                 emitted.put(dedup, complete);
                 sink.row(complete);

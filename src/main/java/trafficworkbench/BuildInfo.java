@@ -1,5 +1,7 @@
 package trafficworkbench;
 
+import burp.api.montoya.logging.Logging;
+
 import javax.swing.*;
 import java.awt.BorderLayout;
 import java.awt.Component;
@@ -27,13 +29,17 @@ final class BuildInfo {
 
     private static String version() {
         String manifestVersion = BuildInfo.class.getPackage().getImplementationVersion();
-        return manifestVersion == null ? "1.3.1" : manifestVersion;
+        return manifestVersion == null ? "1.4.0" : manifestVersion;
     }
 
     static void show(Component parent) {
+        show(parent, null);
+    }
+
+    static void show(Component parent, Logging logging) {
         var window = SwingUtilities.getWindowAncestor(parent);
         var dialog = new JDialog(window, "About HTTP Traffic Workbench", Dialog.ModalityType.DOCUMENT_MODAL);
-        dialog.setContentPane(content(dialog::dispose));
+        dialog.setContentPane(content(dialog::dispose, logging));
         dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
         dialog.getRootPane().registerKeyboardAction(event -> dialog.dispose(), KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),
                 JComponent.WHEN_IN_FOCUSED_WINDOW);
@@ -44,6 +50,10 @@ final class BuildInfo {
     }
 
     static JPanel content(Runnable dismiss) {
+        return content(dismiss, null);
+    }
+
+    static JPanel content(Runnable dismiss, Logging logging) {
         var content = new JPanel(new BorderLayout(0, 16));
         content.setBorder(BorderFactory.createEmptyBorder(22, 24, 18, 24));
         content.add(Dialogs.heading(TrafficWorkbench.NAME, "Version " + release()), BorderLayout.NORTH);
@@ -52,8 +62,8 @@ final class BuildInfo {
         var openProfile = new JButton("Open GitHub profile");
         var copy = new JButton("Copy repository URL");
         var status = new JLabel(" ");
-        openRepository.addActionListener(event -> open(REPOSITORY_URL, status));
-        openProfile.addActionListener(event -> open(OWNER_URL, status));
+        openRepository.addActionListener(event -> open(REPOSITORY_URL, status, logging));
+        openProfile.addActionListener(event -> open(OWNER_URL, status, logging));
         copy.addActionListener(event -> {
             try {
                 Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(REPOSITORY_URL), null);
@@ -84,7 +94,7 @@ final class BuildInfo {
         return content;
     }
 
-    private static void open(String url, JLabel status) {
+    private static void open(String url, JLabel status, Logging logging) {
         if (!Desktop.isDesktopSupported() || !Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
             status.setText("Browser integration is unavailable. Copy the URL to open it.");
             return;
@@ -92,8 +102,15 @@ final class BuildInfo {
         status.setText("Opening GitHub…");
         new SwingWorker<Void, Void>() {
             @Override protected Void doInBackground() throws Exception {
-                Desktop.getDesktop().browse(URI.create(url));
-                return null;
+                try {
+                    Desktop.getDesktop().browse(URI.create(url));
+                    return null;
+                } catch (Exception ex) {
+                    if (logging != null) {
+                        logging.logToError("Could not open GitHub URL in browser.", ex);
+                    }
+                    throw ex;
+                }
             }
 
             @Override protected void done() {
